@@ -214,7 +214,12 @@ html, body {
   justify-content: center;
   gap: 12px;
 }
-.logo-mark { display: block; }
+.logo-mark {
+  display: block;
+  width: 32px;
+  height: auto;
+  object-fit: contain;
+}
 .hero h1 {
   margin: 0;
   font-size: 20px;

@@ -131,6 +131,7 @@ function createToolbarWindow() {
     hasShadow: false,
     alwaysOnTop: true,
     title: 'ArcMotion Recorder',
+    icon: appIconPath(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -178,6 +179,7 @@ function createLicenseWindow() {
     backgroundColor: '#1c1c1e',
     title: 'Activate ArcMotion',
     autoHideMenuBar: true,
+    icon: appIconPath(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -295,6 +297,7 @@ function createEditorWindow() {
     backgroundColor: '#0b0d12',
     title: 'ArcMotion',
     autoHideMenuBar: true,
+    icon: appIconPath(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -481,18 +484,34 @@ function sendRecorderCommand(action) {
 // can never leak.
 let tray = null;
 
-// Embedded 32px PNG mark (dark tile + white ring + record-red dot), matching
-// build/icon.ico. Embedded so the tray always has an icon regardless of
-// whether build/ is packaged into the app.
+// Embedded 32px PNG: exact ArcMotion mark on dark tile. Used when packaged
+// builds omit build/ and as a last-resort tray fallback.
 const TRAY_ICON_PNG =
-  'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAB9klEQVR42s2XS2oCQRCG9Qqu1YCvBEQxkaCpRYOEHEHISTyA5BJBsnIrASGrrCSHkGQnBDyBS5kK39ANYTIPjSQ9i4K2u+qvv15jd0HEFBKkJGK6ImZwonQtVqyfuM2hiJmLmK2I2YuY4ETZW6y5xU4kUBQxExGz6/cH2mi0tFI503K5epKAARaYYFsfxTgCHASt1sXJTpMEbJuVSZQAqdn9pfMIiZ0rhyMwJ0XHpLXd7uhwKKGwPqZcthxzR4AO3VKnLEOcTacPulq96Wbzqev1Ryis2eMMnSwcfNnGLBXsmOzTIqjVGiE4jmazJx2P77XXu9J6vRkKa/Y4QwddbNIyaKejW7CzGiQpk97F4lmXyxcdjW4zo0MHXWywTdKzzThIJUAUABEZkbJXLVf1/rypj/2Ovt5chsKavaq1QxcbbJMycRABUkk0zrmp1UKHwZ2oRoQ9ztBxJLAF41cEaCbq6dIO8Lu5/uE4Kug4EtiCEdeYmQRgThpd2okuy7kTdF05wIjLQioBupSxorPLtubBgc5dObDBFgywolOWSoDuJXWMF79pMj2CAIINtmCAFZ2IVALUjA+Ma75j0v+9DK4ZwYr2Qb4JeC+B9yb0Poa5+BB5/xTn4s/ov/6OvV9IvF/JvF9Kc3Et9/4wycXTzPvj1Mvz/AuGR2NL7bDxTgAAAABJRU5ErkJggg==';
+  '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';
+
+function appIconPath() {
+  const candidates = [
+    path.join(__dirname, '..', 'src', 'assets', 'icon.ico'),
+    path.join(__dirname, '..', 'build', 'icon.ico'),
+  ];
+  for (const p of candidates) {
+    try { if (fs.existsSync(p)) return p; } catch (_) { /* continue */ }
+  }
+  return undefined;
+}
 
 function trayIconImage() {
-  // Prefer the packaged/dev app icon; fall back to the embedded mark.
-  try {
-    const img = nativeImage.createFromPath(path.join(__dirname, '..', 'build', 'icon.ico'));
-    if (img && !img.isEmpty()) return img;
-  } catch (_) { /* fall through */ }
+  // Prefer packaged/dev ICO; then transparent logo PNG; then embedded mark.
+  for (const p of [
+    path.join(__dirname, '..', 'src', 'assets', 'icon.ico'),
+    path.join(__dirname, '..', 'build', 'icon.ico'),
+    path.join(__dirname, '..', 'src', 'assets', 'logo.png'),
+  ]) {
+    try {
+      const img = nativeImage.createFromPath(p);
+      if (img && !img.isEmpty()) return img;
+    } catch (_) { /* try next */ }
+  }
   try {
     return nativeImage.createFromBuffer(Buffer.from(TRAY_ICON_PNG, 'base64'));
   } catch (_) {

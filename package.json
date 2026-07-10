@@ -9,6 +9,7 @@
     "license-api": "node license-api/server.js",
     "test": "node --test \"tests/*.test.mjs\"",
     "make-icon": "node scripts/make-icon.mjs",
+    "process-logo": "python scripts/process-logo.py",
     "pack": "electron-builder --dir",
     "dist": "electron-builder --win"
   },
