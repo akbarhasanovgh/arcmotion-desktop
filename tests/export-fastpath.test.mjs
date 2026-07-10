@@ -1,0 +1,258 @@
+// Unit tests for IVF parsing, export cache hashing, and diagnostics helpers.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  parseIvfHeader,
+  indexIvf,
+  ivfTimestampMs,
+  fourccToCodec,
+  isCodedKeyframe,
+  codecCandidates,
+  buildIvfHeader,
+  buildIvfFrame,
+} from '../src/js/engine/ivf.js';
+import {
+  CACHE_SEGMENT_MS,
+  dirtyRangesFromIndices,
+  dirtySegmentIndices,
+  fnv1aHex,
+  planCacheSegments,
+  segmentContentHash,
+  stableStringify,
+} from '../src/js/engine/exportcache.js';
+import {
+  emptyDiagnostics,
+  finalizeDiagnostics,
+  formatDiagnosticsReport,
+  isFastEngine,
+} from '../src/js/engine/exportdiag.js';
+import {
+  keyframeIndexAtOrBefore,
+  packetIndexAtOrBefore,
+  packetsFromIvf,
+  closeVideoFrame,
+  drawImageAndCloseFrame,
+  videoFrameAsSource,
+} from '../src/js/engine/exportdecode.js';
+
+function buildTinyIvf({ fourcc = 'VP80', frames = 3, w = 16, h = 16 } = {}) {
+  const header = Buffer.alloc(32);
+  header.write('DKIF', 0);
+  header.writeUInt16LE(0, 4);
+  header.writeUInt16LE(32, 6);
+  header.write(fourcc, 8, 4, 'ascii');
+  header.writeUInt16LE(w, 12);
+  header.writeUInt16LE(h, 14);
+  header.writeUInt32LE(1000, 16); // den
+  header.writeUInt32LE(1, 20); // num → 1ms ticks
+  header.writeUInt32LE(frames, 24);
+
+  const parts = [header];
+  for (let i = 0; i < frames; i++) {
+    // VP8 keyframe bit0=0; delta bit0=1
+    const payload = Buffer.from([i === 0 ? 0x00 : 0x01, 0x00, 0x00, 0x00]);
+    const fh = Buffer.alloc(12);
+    fh.writeUInt32LE(payload.length, 0);
+    fh.writeUInt32LE(i * 100, 4); // timestamp ms-ish
+    fh.writeUInt32LE(0, 8);
+    parts.push(fh, payload);
+  }
+  return new Uint8Array(Buffer.concat(parts));
+}
+
+test('parseIvfHeader reads FourCC and dimensions', () => {
+  const bytes = buildTinyIvf({ fourcc: 'VP90', w: 1920, h: 1080 });
+  const h = parseIvfHeader(bytes);
+  assert.equal(h.fourcc, 'VP90');
+  assert.equal(h.width, 1920);
+  assert.equal(h.height, 1080);
+  assert.equal(fourccToCodec('VP90'), 'vp09.00.10.08');
+  assert.ok(codecCandidates('VP90').includes('vp09.00.10.08'));
+});
+
+test('indexIvf marks VP8 keyframes and timestamps', () => {
+  const bytes = buildTinyIvf({ frames: 4 });
+  const { header, frames } = indexIvf(bytes);
+  assert.equal(frames.length, 4);
+  assert.equal(frames[0].keyframe, true);
+  assert.equal(frames[1].keyframe, false);
+  assert.equal(ivfTimestampMs(header, frames[2].timestamp), 200);
+  assert.equal(isCodedKeyframe('VP80', new Uint8Array([0x00])), true);
+  assert.equal(isCodedKeyframe('VP80', new Uint8Array([0x01])), false);
+});
+
+test('packetsFromIvf + packet index helpers', () => {
+  const { packets } = packetsFromIvf(buildTinyIvf({ frames: 5 }));
+  assert.equal(packets.length, 5);
+  assert.equal(packetIndexAtOrBefore(packets, 250), 2);
+  assert.equal(keyframeIndexAtOrBefore(packets, 350), 0);
+});
+
+test('videoFrameAsSource wraps frame for compositor borrow', () => {
+  const fake = { displayWidth: 64, codedWidth: 64, displayHeight: 48, codedHeight: 48 };
+  const src = videoFrameAsSource(fake, { width: 16, height: 9 });
+  assert.equal(src.__exportVideoFrame, fake);
+  assert.equal(src.readyState, 4);
+  assert.equal(src.videoWidth, 64);
+  assert.equal(src.videoHeight, 48);
+});
+
+test('closeVideoFrame and drawImageAndCloseFrame are safe helpers', () => {
+  let closed = 0;
+  const frame = {
+    close() { closed += 1; throw new Error('already closed'); },
+  };
+  closeVideoFrame(frame);
+  closeVideoFrame(null);
+  closeVideoFrame(undefined);
+  assert.equal(closed, 1);
+
+  // Without a real VideoFrame, drawImageAndCloseFrame must still draw and
+  // must not treat a plain object as a closable VideoFrame.
+  let drew = false;
+  const ctx = {
+    drawImage(src, ..._args) {
+      drew = true;
+      assert.equal(src, frame);
+    },
+  };
+  drawImageAndCloseFrame(ctx, frame, 0, 0);
+  assert.equal(drew, true);
+  assert.equal(closed, 1);
+});
+
+test('stableStringify sorts keys', () => {
+  assert.equal(stableStringify({ b: 1, a: 2 }), stableStringify({ a: 2, b: 1 }));
+  assert.notEqual(fnv1aHex('a'), fnv1aHex('b'));
+});
+
+test('planCacheSegments tiles kept duration', () => {
+  const tiles = planCacheSegments(5000, 2000);
+  assert.equal(tiles.length, 3);
+  assert.equal(tiles[0].editInMs, 0);
+  assert.equal(tiles[0].editOutMs, 2000);
+  assert.equal(tiles[2].editOutMs, 5000);
+  assert.equal(CACHE_SEGMENT_MS, 2000);
+});
+
+test('dirtySegmentIndices only marks changed tiles', () => {
+  const planned = [
+    { index: 0, hash: 'aaa' },
+    { index: 1, hash: 'bbb' },
+    { index: 2, hash: 'ccc' },
+  ];
+  const dirty = dirtySegmentIndices({ 0: 'aaa', 1: 'old', 2: 'ccc' }, planned);
+  assert.deepEqual(dirty, [1]);
+  const ranges = dirtyRangesFromIndices(
+    [
+      { index: 0, editInMs: 0, editOutMs: 2000 },
+      { index: 1, editInMs: 2000, editOutMs: 4000 },
+      { index: 2, editInMs: 4000, editOutMs: 6000 },
+    ],
+    [1, 2]
+  );
+  assert.equal(ranges.length, 1);
+  assert.equal(ranges[0].editInMs, 2000);
+  assert.equal(ranges[0].editOutMs, 6000);
+});
+
+test('segmentContentHash changes when zoom in range changes', () => {
+  const project = {
+    segments: [{ inMs: 0, outMs: 5000 }],
+    zooms: [{ tStart: 1000, tEnd: 2000, cx: 0.5, cy: 0.5, level: 1.5 }],
+    clicks: [],
+    durationMs: 5000,
+    videoW: 1920,
+    videoH: 1080,
+    videoBlob: { size: 1234 },
+  };
+  const settings = {
+    outputW: 1920,
+    outputH: 1080,
+    backgroundId: 'sequoia',
+    padding: 40,
+    radius: 20,
+    shadow: 30,
+    zoomEnabled: true,
+  };
+  const opts = { resolution: '1080', fps: 60, quality: 'high' };
+  const a = segmentContentHash(project, settings, opts, 0, 2000);
+  const b = segmentContentHash(
+    {
+      ...project,
+      zooms: [{ tStart: 1000, tEnd: 2000, cx: 0.4, cy: 0.5, level: 2 }],
+    },
+    settings,
+    opts,
+    0,
+    2000
+  );
+  const c = segmentContentHash(project, settings, opts, 3000, 5000);
+  assert.notEqual(a, b);
+  // Later tile unaffected by early zoom → different fingerprint window, may differ;
+  // same project+settings for untouched late tile stays stable across calls:
+  assert.equal(
+    segmentContentHash(project, settings, opts, 3000, 5000),
+    c
+  );
+});
+
+test('buildIvfHeader + buildIvfFrame round-trip', () => {
+  const header = buildIvfHeader({
+    fourcc: 'VP90', width: 64, height: 48, timebaseNum: 1, timebaseDen: 1000, frameCount: 2,
+  });
+  const f0 = buildIvfFrame(new Uint8Array([0x00, 0x01]), 0);
+  const f1 = buildIvfFrame(new Uint8Array([0x01, 0x02, 0x03]), 33);
+  const bytes = new Uint8Array(header.length + f0.length + f1.length);
+  bytes.set(header, 0);
+  bytes.set(f0, header.length);
+  bytes.set(f1, header.length + f0.length);
+  const h = parseIvfHeader(bytes);
+  assert.equal(h.fourcc, 'VP90');
+  assert.equal(h.width, 64);
+  assert.equal(h.height, 48);
+  assert.equal(h.frameCount, 2);
+  const { frames } = indexIvf(bytes);
+  assert.equal(frames.length, 2);
+  assert.equal(frames[1].timestamp, 33);
+});
+
+test('diagnostics report includes required fields', () => {
+  const d = finalizeDiagnostics(
+    emptyDiagnostics({
+      engine: 'FAST_WEBCODECS',
+      exportMode: 'quality',
+      webCodecsActive: true,
+      hardwareDecoder: true,
+      hardwareEncoder: true,
+      decodeMs: 10,
+      compositionMs: 20,
+      encodeMs: 30,
+      muxMs: 5,
+    }),
+    600,
+    1000,
+    60
+  );
+  assert.equal(d.effectiveFps, 600);
+  assert.equal(d.targetFps, 60);
+  assert.equal(d.realtimeFactor, 10);
+  assert.ok(isFastEngine(d.engine));
+  const report = formatDiagnosticsReport(d);
+  assert.match(report, /Total export time:/);
+  assert.match(report, /Export mode: quality/);
+  assert.match(report, /Actual export engine: FAST_WEBCODECS/);
+  assert.match(report, /Realtime factor:/);
+  assert.match(report, /Still tied to 16× playback: false/);
+  assert.match(report, /FAST PATH/);
+});
+
+test('export timing: 60fps×5s yields 300 monotonic PTS', async () => {
+  const { frameCountFor, frameTimestampUs, assertTimestampsMonotonic } =
+    await import('../src/js/engine/exportmath.js');
+  const n = frameCountFor(5000, 60);
+  assert.equal(n, 300);
+  const ts = Array.from({ length: n }, (_, i) => frameTimestampUs(i, 60));
+  assert.equal(assertTimestampsMonotonic(ts).ok, true);
+  assert.equal(ts[60], 1_000_000);
+});

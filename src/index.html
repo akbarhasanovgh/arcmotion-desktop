@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+  <title>ArcMotion</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+
+  <!-- ============================ HOME VIEW ============================ -->
+  <section id="view-home" class="view active">
+    <header class="hero">
+      <div class="hero-logo">
+        <svg class="logo-mark" width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+          <rect x="1" y="1" width="26" height="26" rx="7" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="1.5"/>
+          <circle cx="14" cy="14" r="5.5" fill="none" stroke="#f2f2f5" stroke-width="1.5"/>
+          <circle cx="14" cy="14" r="2.2" fill="#ff453a"/>
+        </svg>
+        <h1>ArcMotion</h1>
+      </div>
+      <p class="hero-sub">Record your screen. Get a beautiful video.</p>
+    </header>
+
+    <div class="home-body">
+      <div class="home-toolbar">
+        <h2 class="section-label">Choose a source</h2>
+        <div class="home-toolbar-right">
+          <label class="quality-select-wrap" title="Recording quality (toolbar has full settings)">
+            <span class="quality-select-label">Record</span>
+            <select id="home-quality-preset" class="quality-select" aria-label="Recording quality preset">
+              <option value="performance">Performance</option>
+              <option value="balanced" selected>Balanced</option>
+              <option value="high">High</option>
+              <option value="maximum">Maximum</option>
+              <option value="custom">Custom</option>
+            </select>
+          </label>
+          <label class="toggle" id="mic-toggle-wrap" title="Record microphone audio">
+            <input type="checkbox" id="mic-toggle" />
+            <span class="toggle-track"><span class="toggle-thumb"></span></span>
+            <span class="toggle-label">Microphone</span>
+          </label>
+          <button class="btn btn-ghost" id="refresh-sources" title="Refresh source list">Refresh</button>
+        </div>
+      </div>
+
+      <div id="source-grid" class="source-grid">
+        <!-- source cards injected by app.js -->
+      </div>
+
+      <div class="home-actions">
+        <button class="btn btn-primary btn-lg" id="start-recording" disabled>
+          <span class="rec-dot-icon"></span>
+          Start Recording
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ========================= RECORDING VIEW ========================= -->
+  <section id="view-recording" class="view">
+    <div class="recording-center">
+      <div class="rec-hud">
+        <div class="rec-pulse">
+          <div class="rec-pulse-ring"></div>
+          <div class="rec-pulse-ring rec-pulse-ring-2"></div>
+          <div class="rec-pulse-dot"></div>
+        </div>
+        <div class="rec-timer" id="rec-timer">00:00</div>
+      </div>
+      <div class="rec-source-name" id="rec-source-name">Recording…</div>
+      <button class="btn btn-danger btn-lg btn-stop" id="stop-recording">
+        <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1" width="10" height="10" rx="2.5" fill="currentColor"/></svg>
+        Stop Recording
+      </button>
+      <p class="rec-hint">The window can be minimized — recording continues.</p>
+    </div>
+  </section>
+
+  <!-- =========================== EDITOR VIEW ========================== -->
+  <section id="view-editor" class="view">
+    <div class="editor-layout">
+
+      <nav class="tool-rail" id="tool-rail" aria-label="Editor panels">
+        <button class="rail-btn active" data-panel="panel-background" title="Background">
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="13" height="13" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="5.7" cy="5.7" r="1.4" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M2.5 11.5 L6.2 8.2 L9 11 L11.2 9.2 L13.5 11.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <button class="rail-btn" data-panel="panel-frame" title="Frame">
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="1.5" width="13" height="13" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="4.8" y="4.8" width="6.4" height="6.4" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+        </button>
+        <button class="rail-btn" data-panel="camera-panel" id="rail-camera" title="Camera" hidden>
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="3.8" width="9.5" height="8.4" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M11 7 L14.5 5 V11 L11 9 Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+        </button>
+        <button class="rail-btn" data-panel="panel-zoom" title="Auto-zoom">
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.7 10.7 L14.3 14.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M4.8 7 H9.2 M7 4.8 V9.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        </button>
+        <button class="rail-btn" data-panel="panel-recording-quality" title="Recording quality">
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.3" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.4 V3.1 M8 12.9 V14.6 M1.4 8 H3.1 M12.9 8 H14.6 M3.3 3.3 L4.5 4.5 M11.5 11.5 L12.7 12.7 M3.3 12.7 L4.5 11.5 M11.5 4.5 L12.7 3.3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        </button>
+      </nav>
+
+      <div class="editor-main">
+        <div class="editor-topbar">
+          <button class="btn btn-ghost" id="back-home" title="Return home (confirm if unexported)">
+            <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M8.5 2.5 L4 7 L8.5 11.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            New recording
+          </button>
+          <input class="project-name" id="project-name" value="Untitled Project" spellcheck="false"
+                 maxlength="80" aria-label="Project name" />
+          <div class="editor-topbar-actions">
+            <button class="btn btn-secondary" id="save-project" title="Save project (.motionlite JSON + video alongside)">Save project</button>
+            <div class="dropdown" id="presets-dropdown">
+              <button class="btn btn-secondary" id="presets-btn" aria-haspopup="true">
+                Presets
+                <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2.5 3.8 L5 6.3 L7.5 3.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+              <div class="dropdown-menu" id="presets-menu" hidden></div>
+              <input type="file" id="preset-import-input" accept=".json,application/json" hidden />
+            </div>
+            <button class="btn btn-primary" id="export-video">Export video</button>
+          </div>
+        </div>
+
+        <div class="preview-wrap">
+          <canvas id="preview-canvas" width="1920" height="1080"></canvas>
+        </div>
+
+        <div class="transport">
+          <button class="btn btn-icon btn-transport" id="go-start" title="Go to start">
+            <svg width="13" height="13" viewBox="0 0 13 13"><rect x="1" y="1.5" width="2" height="10" rx="1" fill="currentColor"/><path d="M12 1.5 L4.5 6.5 L12 11.5 Z" fill="currentColor"/></svg>
+          </button>
+          <button class="btn btn-icon" id="play-pause" title="Play / Pause (Space)">
+            <svg id="icon-play" width="14" height="14" viewBox="0 0 14 14"><path d="M3 1.5 L12 7 L3 12.5 Z" fill="currentColor"/></svg>
+            <svg id="icon-pause" width="14" height="14" viewBox="0 0 14 14" style="display:none"><rect x="2.5" y="1.5" width="3.2" height="11" rx="1" fill="currentColor"/><rect x="8.3" y="1.5" width="3.2" height="11" rx="1" fill="currentColor"/></svg>
+          </button>
+          <button class="btn btn-icon btn-transport" id="go-end" title="Go to end">
+            <svg width="13" height="13" viewBox="0 0 13 13"><path d="M1 1.5 L8.5 6.5 L1 11.5 Z" fill="currentColor"/><rect x="10" y="1.5" width="2" height="10" rx="1" fill="currentColor"/></svg>
+          </button>
+          <span class="time-readout"><span id="time-current">00:00.00</span> / <span id="time-total">00:00.00</span></span>
+          <div class="transport-spacer"></div>
+          <label class="preview-quality" title="Preview render scale — the on-screen preview renders downscaled for speed; export always renders full quality">
+            <span class="pq-label">Preview</span>
+            <select id="ctl-preview-scale">
+              <option value="auto" selected>Auto</option>
+              <option value="1">Full (1/1)</option>
+              <option value="2">1/2</option>
+              <option value="4">1/4</option>
+              <option value="8">1/8</option>
+              <option value="16">1/16</option>
+              <option value="32">1/32</option>
+            </select>
+          </label>
+          <div class="speed-group" id="speed-group" title="Preview playback speed" role="group">
+            <button class="speed-btn active" data-speed="1">×1</button>
+            <button class="speed-btn" data-speed="2">×2</button>
+            <button class="speed-btn" data-speed="4">×4</button>
+            <button class="speed-btn" data-speed="8">×8</button>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="split-clip" title="Split the clip at the playhead (S)">
+            <svg width="13" height="13" viewBox="0 0 13 13" aria-hidden="true"><circle cx="3" cy="3.2" r="1.9" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="3" cy="9.8" r="1.9" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M4.6 4.4 L11.5 10.6 M4.6 8.6 L11.5 2.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+            Split
+          </button>
+          <button class="btn btn-ghost btn-sm" id="add-zoom" title="Add a zoom region at the playhead">+ Add zoom</button>
+        </div>
+
+        <div class="timeline" id="timeline">
+          <div class="time-ruler" id="time-ruler" aria-hidden="true"></div>
+          <div class="timeline-body" id="timeline-body">
+            <div class="timeline-row clip-row">
+              <div class="track-label" aria-hidden="true">Clip</div>
+              <div class="timeline-track clip-track" id="timeline-track">
+                <div class="clip-label" id="clip-label" aria-hidden="true"></div>
+                <div class="trim-shade trim-shade-left" id="trim-shade-left"></div>
+                <div class="trim-shade trim-shade-right" id="trim-shade-right"></div>
+                <div id="segment-layer"></div>
+                <div class="trim-handle trim-handle-left" id="trim-left" title="Trim start"></div>
+                <div class="trim-handle trim-handle-right" id="trim-right" title="Trim end"></div>
+              </div>
+            </div>
+            <div class="timeline-row zoom-row">
+              <div class="track-label" aria-hidden="true">Zoom</div>
+              <div class="timeline-track zoom-track" id="zoom-track">
+                <div id="zoom-blocks"></div>
+              </div>
+            </div>
+            <div class="playhead" id="playhead"></div>
+          </div>
+        </div>
+      </div>
+
+      <aside class="sidebar" id="sidebar">
+
+        <details class="panel" id="panel-background" open>
+          <summary>
+            <svg class="panel-icon" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect x="1" y="1" width="12" height="12" rx="3" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="5" cy="5" r="1.2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M2 10.5 L5.5 7.5 L8 10 L10 8.5 L12 10.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>Background</span>
+          </summary>
+          <div class="panel-body">
+            <div class="seg-tabs" id="bg-tabs" role="tablist">
+              <button class="seg-tab active" data-tab="wallpaper" role="tab">Wallpaper</button>
+              <button class="seg-tab" data-tab="gradient" role="tab">Gradient</button>
+              <button class="seg-tab" data-tab="color" role="tab">Color</button>
+            </div>
+
+            <div class="bg-tab-page" id="bg-page-wallpaper">
+              <div class="chip-row" id="bg-cat-chips">
+                <button class="chip active" data-cat="all">All</button>
+                <button class="chip" data-cat="nature">Nature</button>
+                <button class="chip" data-cat="space">Space</button>
+                <button class="chip" data-cat="art">Art</button>
+              </div>
+              <div class="bg-scroll" id="bg-scroll">
+                <div class="bg-row" id="bg-grid"></div>
+              </div>
+            </div>
+
+            <div class="bg-tab-page" id="bg-page-gradient" hidden>
+              <canvas class="grad-preview" id="grad-preview-canvas" width="256" height="88"></canvas>
+              <div class="control-row">
+                <label for="ctl-grad-c1">Color A</label>
+                <input type="color" id="ctl-grad-c1" value="#6366f1" class="color-input" />
+                <span class="control-value"></span>
+              </div>
+              <div class="control-row">
+                <label for="ctl-grad-c2">Color B</label>
+                <input type="color" id="ctl-grad-c2" value="#a855f7" class="color-input" />
+                <span class="control-value"></span>
+              </div>
+              <div class="control-row">
+                <label for="ctl-grad-angle">Angle</label>
+                <input type="range" id="ctl-grad-angle" min="0" max="360" step="1" value="135" />
+                <span class="control-value" id="val-grad-angle">135°</span>
+              </div>
+            </div>
+
+            <div class="bg-tab-page" id="bg-page-color" hidden>
+              <div class="control-row">
+                <label for="ctl-bg-color">Color</label>
+                <input type="color" id="ctl-bg-color" value="#26282e" class="color-input" />
+                <span class="control-value"></span>
+              </div>
+              <div class="bg-grid" id="color-swatches"></div>
+            </div>
+          </div>
+        </details>
+
+        <details class="panel" id="panel-frame" open>
+          <summary>
+            <svg class="panel-icon" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect x="1" y="1" width="12" height="12" rx="3" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="4" y="4" width="6" height="6" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>
+            <span>Frame</span>
+          </summary>
+          <div class="panel-body">
+            <div class="control-row">
+              <label for="ctl-padding">Padding</label>
+              <input type="range" id="ctl-padding" min="0" max="160" step="1" value="72" />
+              <span class="control-value" id="val-padding">72</span>
+            </div>
+            <div class="control-row">
+              <label for="ctl-radius">Corner radius</label>
+              <input type="range" id="ctl-radius" min="0" max="48" step="1" value="14" />
+              <span class="control-value" id="val-radius">14</span>
+            </div>
+            <div class="control-row">
+              <label for="ctl-shadow">Shadow</label>
+              <input type="range" id="ctl-shadow" min="0" max="100" step="1" value="55" />
+              <span class="control-value" id="val-shadow">55</span>
+            </div>
+            <div class="control-row">
+              <label for="ctl-inset">Inset</label>
+              <input type="range" id="ctl-inset" min="0" max="40" step="1" value="0" />
+              <span class="control-value" id="val-inset">0</span>
+            </div>
+            <div class="control-row">
+              <label for="ctl-inset-color">Inset color</label>
+              <input type="color" id="ctl-inset-color" value="#ffffff" class="color-input" />
+              <span class="control-value"></span>
+            </div>
+            <div class="control-row">
+              <label for="ctl-inset-opacity">Inset opacity</label>
+              <input type="range" id="ctl-inset-opacity" min="0" max="1" step="0.05" value="0.9" />
+              <span class="control-value" id="val-inset-opacity">0.9</span>
+            </div>
+            <div class="aspect-row">
+              <label>Aspect</label>
+              <div class="chip-row" id="aspect-chips">
+                <button class="chip active" data-aspect="auto">Auto</button>
+                <button class="chip" data-aspect="16:9">16:9</button>
+                <button class="chip" data-aspect="9:16">9:16</button>
+                <button class="chip" data-aspect="4:3">4:3</button>
+                <button class="chip" data-aspect="1:1">1:1</button>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="panel" id="camera-panel" open hidden>
+          <summary>
+            <svg class="panel-icon" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect x="1" y="3" width="8.5" height="8" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M9.5 6.2 L13 4.2 V9.8 L9.5 7.8 Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
+            <span>Camera</span>
+          </summary>
+          <div class="panel-body">
+            <div class="aspect-row">
+              <label>Camera position</label>
+              <div class="cam-pos-grid" id="cam-pos-grid" role="group" aria-label="Camera position">
+                <button type="button" class="cam-pos-cell" data-pos="tl" title="Top left" aria-label="Top left"></button>
+                <button type="button" class="cam-pos-cell" data-pos="tc" title="Top center" aria-label="Top center"></button>
+                <button type="button" class="cam-pos-cell" data-pos="tr" title="Top right" aria-label="Top right"></button>
+                <button type="button" class="cam-pos-cell" data-pos="ml" title="Middle left" aria-label="Middle left"></button>
+                <button type="button" class="cam-pos-cell" data-pos="c" title="Center" aria-label="Center"></button>
+                <button type="button" class="cam-pos-cell" data-pos="mr" title="Middle right" aria-label="Middle right"></button>
+                <button type="button" class="cam-pos-cell" data-pos="bl" title="Bottom left" aria-label="Bottom left"></button>
+                <button type="button" class="cam-pos-cell" data-pos="bc" title="Bottom center" aria-label="Bottom center"></button>
+                <button type="button" class="cam-pos-cell active" data-pos="br" title="Bottom right" aria-label="Bottom right"></button>
+              </div>
+              <p class="panel-hint">Drag the camera in the preview for a custom spot.</p>
+            </div>
+            <div class="control-row">
+              <label for="ctl-cam-size">Camera size</label>
+              <input type="range" id="ctl-cam-size" min="0.12" max="0.5" step="0.01" value="0.28" />
+              <span class="control-value" id="val-cam-size">28%</span>
+            </div>
+            <div class="control-row">
+              <label for="ctl-cam-round">Camera roundness</label>
+              <input type="range" id="ctl-cam-round" min="0" max="50" step="1" value="50" />
+              <span class="control-value" id="val-cam-round">100%</span>
+            </div>
+            <label class="toggle">
+              <input type="checkbox" id="ctl-cam-hide" />
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              <span class="toggle-label">Hide camera</span>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="ctl-cam-mirror" />
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              <span class="toggle-label">Mirror camera</span>
+            </label>
+            <div class="control-row" title="Webcam size while the screen is zoomed in">
+              <label for="ctl-cam-zoom-size">Size during zoom</label>
+              <input type="range" id="ctl-cam-zoom-size" min="0.12" max="0.7" step="0.01" value="0.4" />
+              <span class="control-value" id="val-cam-zoom-size">40%</span>
+            </div>
+          </div>
+        </details>
+
+        <details class="panel" id="panel-zoom" open>
+          <summary>
+            <svg class="panel-icon" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M9.4 9.4 L12.8 12.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M4 6 H8 M6 4 V8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+            <span>Auto-zoom</span>
+          </summary>
+          <div class="panel-body">
+            <label class="toggle">
+              <input type="checkbox" id="ctl-zoom-enabled" checked />
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              <span class="toggle-label">Enable zoom</span>
+            </label>
+            <div class="control-row">
+              <label for="ctl-zoom-intensity">Intensity</label>
+              <input type="range" id="ctl-zoom-intensity" min="1.2" max="3" step="0.05" value="1.8" />
+              <span class="control-value" id="val-zoom-intensity">1.8</span>
+            </div>
+            <label class="toggle" title="Plan the camera from interaction intent (clicks, typing, drags, scrolls, dwells) instead of per-click zoom pulses">
+              <input type="checkbox" id="ctl-auto-director" checked />
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              <span class="toggle-label">Auto-director (intent-aware camera)</span>
+            </label>
+            <div class="control-row" title="How eagerly the camera moves: low = calm and floaty, high = snappy">
+              <label for="ctl-motion-intensity">Motion</label>
+              <input type="range" id="ctl-motion-intensity" min="0" max="1" step="0.05" value="0.5" />
+              <span class="control-value" id="val-motion-intensity">0.50</span>
+            </div>
+            <button class="btn btn-ghost btn-sm btn-block" id="regen-zooms" title="Re-plan the automatic camera from the recorded interactions. Manual zoom blocks are kept untouched.">Regenerate auto camera</button>
+            <p class="panel-hint">Select a zoom block on the timeline, drag its edges to resize, press Delete to remove it.</p>
+          </div>
+        </details>
+
+        <details class="panel" id="zoom-edit-panel" open hidden>
+          <summary>
+            <svg class="panel-icon" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M9.4 9.4 L12.8 12.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            <span>Selected zoom</span>
+            <span class="mode-badge" id="zoom-mode-badge">Auto</span>
+          </summary>
+          <div class="panel-body">
+            <div class="control-row">
+              <label for="ctl-zoom-level">Level</label>
+              <input type="range" id="ctl-zoom-level" min="1.2" max="4" step="0.05" value="1.8" />
+              <span class="control-value" id="val-zoom-level">1.8×</span>
+            </div>
+            <p class="panel-hint" id="zoom-position-hint">Click anywhere on the preview to set this zoom's focus point (switches it to Manual).</p>
+            <button class="btn btn-danger btn-sm btn-block" id="zoom-delete">Delete zoom</button>
+          </div>
+        </details>
+
+        <details class="panel" id="panel-recording-quality">
+          <summary>
+            <svg class="panel-icon" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M7 1.2 V2.8 M7 11.2 V12.8 M1.2 7 H2.8 M11.2 7 H12.8 M2.9 2.9 L4 4 M10 10 L11.1 11.1 M2.9 11.1 L4 10 M10 4 L11.1 2.9" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+            <span>Recording quality</span>
+          </summary>
+          <div class="panel-body">
+            <p class="panel-hint" id="erq-hint"></p>
+            <div class="aspect-row">
+              <label>Preset</label>
+              <div class="chip-row" id="erq-preset-row"></div>
+            </div>
+            <div class="aspect-row">
+              <label>Codec</label>
+              <div class="chip-row" id="erq-codec-row"></div>
+            </div>
+            <div class="aspect-row">
+              <label>Frame rate</label>
+              <div class="chip-row" id="erq-fps-row"></div>
+            </div>
+            <div class="aspect-row">
+              <label>Resolution scale</label>
+              <div class="chip-row" id="erq-scale-row"></div>
+            </div>
+            <div class="control-row">
+              <label for="erq-bitrate">Bitrate</label>
+              <input type="range" id="erq-bitrate" min="4" max="200" step="1" />
+              <span class="control-value" id="erq-bitrate-label"></span>
+            </div>
+            <p class="panel-hint">Applies to your NEXT recording (recording starts from the floating toolbar). Export resolution/quality is separate — set it in the Export dialog.</p>
+          </div>
+        </details>
+
+      </aside>
+    </div>
+  </section>
+
+  <!-- ======================== EXPORT OVERLAY ========================== -->
+  <div class="export-overlay" id="export-overlay" hidden>
+    <div class="export-card">
+      <h3 id="export-title">Exporting…</h3>
+      <div class="progress"><div class="progress-fill" id="export-progress"></div></div>
+      <p class="export-status" id="export-status">Rendering frames</p>
+      <p class="export-hint" style="margin:8px 0 0;color:#6e6e73;font-size:11.5px;line-height:1.35;">
+        Progress shows effective encode FPS and realtime factor.
+      </p>
+      <button class="btn btn-ghost" id="export-cancel">Cancel</button>
+    </div>
+  </div>
+
+  <!-- ============================= TOASTS ============================= -->
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,478 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+  <title>ArcMotion Recorder</title>
+  <style>
+    :root {
+      --surface: #242426;
+      --elevated: #2c2c2e;
+      --border: rgba(255, 255, 255, 0.09);
+      --hairline: rgba(255, 255, 255, 0.06);
+      --text: #f2f2f5;
+      --text-2: #a1a1a6;
+      --text-3: #6e6e73;
+      --accent: #0a84ff;
+      --accent-soft: rgba(10, 132, 255, 0.14);
+      --record: #ff453a;
+      --ease: cubic-bezier(0.25, 0.6, 0.35, 1);
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%;
+      background: transparent;
+      font-family: -apple-system, "SF Pro Text", "Segoe UI", Inter, system-ui, sans-serif;
+      font-size: 13px;
+      color: var(--text);
+      overflow: hidden;
+      user-select: none;
+      -webkit-font-smoothing: antialiased;
+    }
+    #stage {
+      position: relative;
+      height: 100%;
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      padding-bottom: 12px;
+    }
+
+    /* ------------------------------ Pill ------------------------------ */
+    .pill {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      height: 56px;
+      padding: 0 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      -webkit-app-region: drag;
+    }
+    .pill.hidden { display: none; }
+    .pill button, .pill .no-drag { -webkit-app-region: no-drag; }
+
+    .tb-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 36px;
+      padding: 0 10px;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text);
+      font: inherit;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 140ms var(--ease), border-color 140ms var(--ease),
+                  color 140ms var(--ease);
+      white-space: nowrap;
+    }
+    .tb-btn:hover { background: rgba(255, 255, 255, 0.06); }
+    .tb-btn.armed { background: var(--accent-soft); color: var(--accent); }
+    .tb-btn .caret { color: var(--text-3); display: inline-flex; margin-left: 1px; }
+    .tb-btn.armed .caret { color: var(--accent); }
+    .tb-btn svg { flex: none; }
+    .tb-label {
+      max-width: 88px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .tb-close { width: 32px; padding: 0; color: var(--text-2); }
+    .tb-close:hover { color: #ff8d85; background: rgba(255, 69, 58, 0.12); }
+
+    .tb-sep { width: 1px; height: 24px; background: var(--hairline); flex: none; margin: 0 3px; }
+
+    .tb-record {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      height: 38px;
+      padding: 0 16px;
+      margin-left: 3px;
+      border: none;
+      border-radius: 8px;
+      background: var(--record);
+      color: #fff;
+      font: inherit;
+      font-weight: 590;
+      cursor: pointer;
+      transition: background 140ms var(--ease);
+      white-space: nowrap;
+    }
+    .tb-record:hover { background: #ff5c52; }
+    .rec-dot { width: 8px; height: 8px; border-radius: 50%; background: #fff; }
+
+    :focus { outline: none; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+
+    /* Mic level meter */
+    .meter {
+      display: none;
+      align-items: flex-end;
+      gap: 2px;
+      height: 14px;
+      margin-left: 2px;
+    }
+    .meter.on { display: inline-flex; }
+    .meter i {
+      width: 3px;
+      height: 3px;
+      border-radius: 2px;
+      background: var(--accent);
+      transition: height 60ms linear;
+    }
+
+    /* --------------------------- Recording chip --------------------------- */
+    .chip {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      height: 48px;
+      padding: 0 8px 0 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      -webkit-app-region: drag;
+    }
+    .chip.hidden { display: none; }
+    .chip button { -webkit-app-region: no-drag; }
+    .chip-dot {
+      width: 9px; height: 9px; border-radius: 50%;
+      background: var(--record);
+      animation: pulse 1.4s ease-in-out infinite;
+      flex: none;
+    }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+    .chip-timer {
+      font-variant-numeric: tabular-nums;
+      font-weight: 590;
+      font-size: 14px;
+      min-width: 46px;
+    }
+    .chip-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 12px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--elevated);
+      color: var(--text);
+      font: inherit;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 140ms var(--ease), border-color 140ms var(--ease);
+    }
+    .chip-btn:hover { background: #333336; }
+    .chip-btn.stop {
+      background: var(--record);
+      border-color: transparent;
+      color: #fff;
+      font-weight: 590;
+    }
+    .chip-btn.stop:hover { background: #ff5c52; }
+
+    /* ------------------------------ Popovers ------------------------------ */
+    .popover {
+      position: absolute;
+      bottom: 80px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 400px;
+      max-height: 356px;
+      overflow-y: auto;
+      background: var(--elevated);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+      padding: 8px;
+      -webkit-app-region: no-drag;
+    }
+    .popover[hidden] { display: none; }
+    .popover h4 {
+      margin: 4px 6px 8px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-2);
+    }
+    ::-webkit-scrollbar { width: 8px; }
+    ::-webkit-scrollbar-thumb { background: rgba(255,255,255,.12); border-radius: 8px; }
+
+    .display-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .display-card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      padding: 6px;
+      cursor: pointer;
+      text-align: left;
+      color: var(--text);
+      font: inherit;
+      transition: border-color 140ms var(--ease);
+    }
+    .display-card:hover { border-color: rgba(255, 255, 255, 0.2); }
+    .display-card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+    .display-card img { width: 100%; border-radius: 5px; display: block; background: #000; }
+    .display-card span {
+      display: block;
+      margin-top: 5px;
+      font-size: 12px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--text-2);
+    }
+
+    .dev-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      padding: 8px 10px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text);
+      font: inherit;
+      cursor: pointer;
+      text-align: left;
+      transition: background 120ms var(--ease);
+    }
+    .dev-item:hover { background: rgba(255, 255, 255, 0.06); }
+    .dev-item.selected { background: var(--accent-soft); }
+    .dev-item .check { width: 14px; color: var(--accent); flex: none; }
+
+    /* ------------------------ Recording quality UI ------------------------ */
+    .quality-hint {
+      margin: 4px 6px 10px;
+      font-size: 11px;
+      line-height: 1.45;
+      color: var(--text-3);
+    }
+    .seg-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin: 0 4px 10px;
+    }
+    .seg-btn {
+      flex: 1 1 auto;
+      min-width: 0;
+      padding: 6px 8px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--text-2);
+      font: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease);
+      white-space: nowrap;
+    }
+    .seg-btn:hover { background: rgba(255, 255, 255, 0.06); color: var(--text); }
+    .seg-btn.on {
+      background: var(--accent-soft);
+      border-color: rgba(10, 132, 255, 0.45);
+      color: var(--accent);
+    }
+    .adv-toggle {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      width: calc(100% - 8px);
+      margin: 2px 4px 6px;
+      padding: 8px 10px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text-2);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: left;
+    }
+    .adv-toggle:hover { background: rgba(255, 255, 255, 0.06); color: var(--text); }
+    .adv-toggle .chev { color: var(--text-3); transition: transform 140ms var(--ease); }
+    .adv-toggle.open .chev { transform: rotate(180deg); }
+    .adv-panel { margin: 0 4px 8px; padding: 0 6px; }
+    .adv-panel[hidden] { display: none; }
+    .adv-field { margin-bottom: 10px; }
+    .adv-field label {
+      display: block;
+      margin-bottom: 5px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-2);
+    }
+    .adv-field input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+    }
+    .adv-mbps {
+      font-size: 11px;
+      color: var(--text-3);
+      margin-top: 3px;
+    }
+    .tb-quality-tag {
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--text-3);
+      letter-spacing: 0.02em;
+      max-width: 52px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* ------------------------------ Mini toast ------------------------------ */
+    #tb-toast {
+      position: absolute;
+      bottom: 80px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: var(--elevated);
+      border: 1px solid rgba(255, 69, 58, 0.45);
+      color: #ffb4ae;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 12px;
+      max-width: 560px;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 140ms var(--ease);
+    }
+    #tb-toast.show { opacity: 1; }
+    #tb-toast.info { border-color: var(--border); color: var(--text); }
+  </style>
+</head>
+<body>
+  <div id="stage">
+
+    <!-- Idle pill -->
+    <div class="pill" id="pill-idle">
+      <button class="tb-btn tb-close no-drag" id="tb-close" title="Quit ArcMotion">
+        <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2 2 L10 10 M10 2 L2 10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+      </button>
+
+      <div class="tb-sep"></div>
+
+      <button class="tb-btn no-drag armed" id="tb-display" title="Choose which display to record">
+        <svg width="15" height="15" viewBox="0 0 15 15"><rect x="1" y="2.5" width="13" height="8.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5.5 13 H9.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        <span class="tb-label" id="tb-display-label">Display</span>
+        <span class="caret"><svg width="9" height="9" viewBox="0 0 9 9" aria-hidden="true"><path d="M2 3.4 L4.5 5.9 L7 3.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      </button>
+
+      <button class="tb-btn no-drag" id="tb-area" title="Record a selected area of the display">
+        <svg width="15" height="15" viewBox="0 0 15 15"><path d="M1.5 4.5 V2.5 A1 1 0 0 1 2.5 1.5 H4.5 M10.5 1.5 H12.5 A1 1 0 0 1 13.5 2.5 V4.5 M13.5 10.5 V12.5 A1 1 0 0 1 12.5 13.5 H10.5 M4.5 13.5 H2.5 A1 1 0 0 1 1.5 12.5 V10.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><rect x="4.6" y="4.6" width="5.8" height="5.8" rx="0.8" fill="none" stroke="currentColor" stroke-width="1.1" stroke-dasharray="2 1.6"/></svg>
+        <span class="tb-label" id="tb-area-label">Area</span>
+      </button>
+
+      <div class="tb-sep"></div>
+
+      <button class="tb-btn no-drag" id="tb-camera" title="Camera overlay">
+        <svg width="15" height="15" viewBox="0 0 15 15"><rect x="1" y="3.5" width="9" height="8" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10 6.6 L13.6 4.6 V10.4 L10 8.4 Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
+        <span class="tb-label" id="tb-camera-label">No camera</span>
+        <span class="caret"><svg width="9" height="9" viewBox="0 0 9 9" aria-hidden="true"><path d="M2 3.4 L4.5 5.9 L7 3.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      </button>
+
+      <button class="tb-btn no-drag" id="tb-mic" title="Microphone">
+        <svg width="15" height="15" viewBox="0 0 15 15"><rect x="5.4" y="1" width="4.2" height="7.6" rx="2.1" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M3 7.2 A4.5 4.5 0 0 0 12 7.2 M7.5 11.8 V14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        <span class="tb-label" id="tb-mic-label">No mic</span>
+        <span class="meter" id="tb-meter"><i></i><i></i><i></i><i></i><i></i></span>
+        <span class="caret"><svg width="9" height="9" viewBox="0 0 9 9" aria-hidden="true"><path d="M2 3.4 L4.5 5.9 L7 3.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      </button>
+
+      <div class="tb-sep"></div>
+
+      <button class="tb-btn no-drag" id="tb-open" title="Open a saved .motionlite project">
+        <svg width="15" height="15" viewBox="0 0 15 15"><path d="M1.5 3.5 A1 1 0 0 1 2.5 2.5 H5.5 L7 4.2 H12.5 A1 1 0 0 1 13.5 5.2 V11.5 A1 1 0 0 1 12.5 12.5 H2.5 A1 1 0 0 1 1.5 11.5 Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
+        <span class="tb-label">Open</span>
+      </button>
+
+      <button class="tb-btn no-drag" id="tb-settings" title="Recording quality">
+        <svg width="15" height="15" viewBox="0 0 15 15" aria-hidden="true"><circle cx="7.5" cy="7.5" r="2.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M7.5 1.2 V2.8 M7.5 12.2 V13.8 M1.2 7.5 H2.8 M12.2 7.5 H13.8 M3.1 3.1 L4.2 4.2 M10.8 10.8 L11.9 11.9 M3.1 11.9 L4.2 10.8 M10.8 4.2 L11.9 3.1" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+        <span class="tb-quality-tag" id="tb-quality-label">Balanced</span>
+      </button>
+
+      <button class="tb-record no-drag" id="tb-record" title="Start recording (3-2-1 countdown)">
+        <span class="rec-dot"></span>
+        Record
+      </button>
+    </div>
+
+    <!-- Recording chip -->
+    <div class="chip hidden" id="pill-rec">
+      <span class="chip-dot"></span>
+      <span class="chip-timer" id="chip-timer">00:00</span>
+      <button class="chip-btn stop no-drag" id="chip-stop" title="Stop and open the editor">
+        <svg width="10" height="10" viewBox="0 0 10 10"><rect x="0.5" y="0.5" width="9" height="9" rx="2" fill="currentColor"/></svg>
+        Stop
+      </button>
+      <button class="chip-btn no-drag" id="chip-restart" title="Discard this take and start a new one">
+        <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2 6 A4 4 0 1 1 3.2 8.9 M2 6 V2.8 M2 6 H5.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        Restart
+      </button>
+      <button class="chip-btn no-drag" id="chip-cancel" title="Discard and return to the toolbar">
+        <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 1 L9 9 M9 1 L1 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        Cancel
+      </button>
+    </div>
+
+    <!-- Popovers -->
+    <div class="popover" id="pop-display" hidden>
+      <h4>Record display</h4>
+      <div class="display-grid" id="display-grid"></div>
+    </div>
+    <div class="popover" id="pop-camera" hidden>
+      <h4>Camera</h4>
+      <div id="camera-list"></div>
+    </div>
+    <div class="popover" id="pop-mic" hidden>
+      <h4>Microphone</h4>
+      <div id="mic-list"></div>
+    </div>
+    <div class="popover" id="pop-settings" hidden>
+      <h4>Recording quality</h4>
+      <p class="quality-hint" id="rq-hint"></p>
+      <div class="seg-row" id="rq-preset-row"></div>
+      <button type="button" class="adv-toggle" id="rq-adv-toggle" aria-expanded="false">
+        <span>Advanced</span>
+        <span class="chev"><svg width="9" height="9" viewBox="0 0 9 9" aria-hidden="true"><path d="M2 3.4 L4.5 5.9 L7 3.4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      </button>
+      <div class="adv-panel" id="rq-adv-panel" hidden>
+        <div class="adv-field">
+          <label>Codec</label>
+          <div class="seg-row" id="rq-codec-row"></div>
+        </div>
+        <div class="adv-field">
+          <label>Frame rate</label>
+          <div class="seg-row" id="rq-fps-row"></div>
+        </div>
+        <div class="adv-field">
+          <label>Resolution scale</label>
+          <div class="seg-row" id="rq-scale-row"></div>
+        </div>
+        <div class="adv-field">
+          <label for="rq-bitrate">Bitrate (Mbps)</label>
+          <input type="range" id="rq-bitrate" min="4" max="200" step="1" />
+          <div class="adv-mbps" id="rq-bitrate-label"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="tb-toast"></div>
+  </div>
+
+  <script type="module" src="js/toolbar.js"></script>
+</body>
+</html>

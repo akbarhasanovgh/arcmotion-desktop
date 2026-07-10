@@ -1,0 +1,52 @@
+﻿# Dependencies
+node_modules/
+license-api/node_modules/
+
+# Build outputs / packaged apps
+dist/
+dist-new/
+build/Release/
+*.exe
+*.msi
+*.dmg
+*.AppImage
+*.blockmap
+*.asar
+
+# Extracted asar / local unpack dirs
+_asar_extract/
+_asar_extract_new/
+_asar_final/
+
+# Runtime / local data
+.data/
+license-api/data/
+*.db
+*.db-shm
+*.db-wal
+
+# Nested website repo (pushed separately)
+website/
+
+# Secrets / env
+.env
+.env.*
+!.env.example
+.dev.vars
+
+# Logs / temp
+logs/
+*.log
+electron-out.txt
+electron-err.txt
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.sw?

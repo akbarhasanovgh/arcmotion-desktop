@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+  <title>Select area</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0;
+      width: 100%; height: 100%;
+      background: transparent;
+      overflow: hidden;
+      user-select: none;
+      cursor: crosshair;
+      font-family: -apple-system, "SF Pro Text", "Segoe UI", Inter, system-ui, sans-serif;
+    }
+    /* Four shades dim everything outside the selection. */
+    .shade { position: fixed; background: rgba(0, 0, 0, 0.5); pointer-events: none; }
+
+    #sel {
+      position: fixed;
+      border: 1.5px solid #0a84ff;
+      box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4);
+      cursor: move;
+      background: transparent;
+    }
+    /* Guide lines: thirds inside the selection */
+    #sel .guide { position: absolute; background: rgba(10, 132, 255, 0.3); pointer-events: none; }
+    #sel .gv1 { left: 33.333%; top: 0; width: 1px; height: 100%; }
+    #sel .gv2 { left: 66.666%; top: 0; width: 1px; height: 100%; }
+    #sel .gh1 { top: 33.333%; left: 0; height: 1px; width: 100%; }
+    #sel .gh2 { top: 66.666%; left: 0; height: 1px; width: 100%; }
+
+    .handle {
+      position: absolute;
+      width: 12px; height: 12px;
+      background: #fff;
+      border: 1.5px solid #0a84ff;
+      border-radius: 3px;
+      z-index: 3;
+    }
+    .h-nw { left: -7px; top: -7px; cursor: nwse-resize; }
+    .h-n  { left: calc(50% - 6px); top: -7px; cursor: ns-resize; }
+    .h-ne { right: -7px; top: -7px; cursor: nesw-resize; }
+    .h-e  { right: -7px; top: calc(50% - 6px); cursor: ew-resize; }
+    .h-se { right: -7px; bottom: -7px; cursor: nwse-resize; }
+    .h-s  { left: calc(50% - 6px); bottom: -7px; cursor: ns-resize; }
+    .h-sw { left: -7px; bottom: -7px; cursor: nesw-resize; }
+    .h-w  { left: -7px; top: calc(50% - 6px); cursor: ew-resize; }
+
+    #dims {
+      position: absolute;
+      top: -34px; left: 0;
+      background: #2c2c2e;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      color: #f2f2f5;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      padding: 4px 9px;
+      border-radius: 6px;
+      white-space: nowrap;
+      pointer-events: none;
+    }
+    #hint {
+      position: fixed;
+      left: 50%; top: 28px;
+      transform: translateX(-50%);
+      background: #2c2c2e;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      color: #f2f2f5;
+      font-size: 13px;
+      padding: 9px 16px;
+      border-radius: 8px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      pointer-events: none;
+      z-index: 5;
+    }
+    #hint b { color: #63aeff; font-weight: 500; }
+  </style>
+</head>
+<body>
+  <div class="shade" id="shade-t"></div>
+  <div class="shade" id="shade-b"></div>
+  <div class="shade" id="shade-l"></div>
+  <div class="shade" id="shade-r"></div>
+
+  <div id="sel">
+    <div class="guide gv1"></div><div class="guide gv2"></div>
+    <div class="guide gh1"></div><div class="guide gh2"></div>
+    <div class="handle h-nw" data-h="nw"></div>
+    <div class="handle h-n"  data-h="n"></div>
+    <div class="handle h-ne" data-h="ne"></div>
+    <div class="handle h-e"  data-h="e"></div>
+    <div class="handle h-se" data-h="se"></div>
+    <div class="handle h-s"  data-h="s"></div>
+    <div class="handle h-sw" data-h="sw"></div>
+    <div class="handle h-w"  data-h="w"></div>
+    <div id="dims">0 × 0</div>
+  </div>
+
+  <div id="hint">Drag to position, handles to resize — <b>Enter</b> to confirm, <b>Esc</b> to cancel</div>
+
+  <script src="js/area-select.js"></script>
+</body>
+</html>
