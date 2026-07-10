@@ -16,6 +16,18 @@ import {
 } from './engine/recordingquality.js';
 import { normalizeToCaptureSpace } from './engine/CoordinateTransform.js';
 import { resolveCursorExcluded } from './engine/CursorEraser.js';
+import {
+  registerCaptureSession,
+  unregisterCaptureSession,
+  beginCaptureMetrics,
+  endCaptureMetrics,
+  makeBoundedChunkQueue,
+  watchTrackHealth,
+  stopStreamTracks,
+  attachCaptureDrain,
+} from './engine/capturehealth.js';
+
+export { attachCaptureDrain, waitCaptureSettle, CAPTURE_RESTART_SETTLE_MS } from './engine/capturehealth.js';
 
 const MIME_ALL = [
   'video/webm;codecs=vp9,opus',
@@ -228,6 +240,17 @@ export async function startCapture(source, withMic, opts = {}) {
   if (micStream) tracks.push(...micStream.getAudioTracks());
   const combined = new MediaStream(tracks);
 
+  const screenSessionId = registerCaptureSession('screen', videoStream, `screen:${source.id}`);
+  const micSessionId = micStream
+    ? registerCaptureSession(
+        'mic',
+        micStream,
+        typeof withMic === 'object' && withMic.deviceId
+          ? `mic:${withMic.deviceId}`
+          : 'mic:default'
+      )
+    : null;
+
   const trackSettings = videoStream.getVideoTracks()[0]?.getSettings?.() || {};
   const capW = trackSettings.width || scaledDimensions(px.pxWidth, px.pxHeight, resolved.scale).width;
   const capH = trackSettings.height || scaledDimensions(px.pxWidth, px.pxHeight, resolved.scale).height;
@@ -247,6 +270,9 @@ export async function startCapture(source, withMic, opts = {}) {
     bitrateMbps: resolved.bitrateMbps,
   });
 
+  const detachWatchers = [];
+  for (const t of combined.getTracks()) detachWatchers.push(watchTrackHealth(t));
+
   let recorder;
   try {
     recorder = new MediaRecorder(combined, {
@@ -254,15 +280,18 @@ export async function startCapture(source, withMic, opts = {}) {
       videoBitsPerSecond,
     });
   } catch (err) {
+    for (const d of detachWatchers) d();
+    unregisterCaptureSession(screenSessionId);
+    if (micSessionId) unregisterCaptureSession(micSessionId);
     const next = fallbackPreset(resolved.preset);
     if (next && !opts._retried) {
       const msg =
         `Recorder failed at ${PRESET_LABELS[resolved.preset]} — ` +
         `falling back to ${PRESET_LABELS[next]}.`;
       if (onToast) onToast(msg);
-      for (const t of combined.getTracks()) t.stop();
-      if (micStream) for (const t of micStream.getTracks()) t.stop();
-      for (const t of videoStream.getTracks()) t.stop();
+      stopStreamTracks(combined);
+      stopStreamTracks(micStream);
+      stopStreamTracks(videoStream);
       return startCapture(source, withMic, {
         ...opts,
         screen: null,
@@ -274,33 +303,75 @@ export async function startCapture(source, withMic, opts = {}) {
   }
 
   const chunks = [];
+  const chunkQueue = makeBoundedChunkQueue(chunks, {
+    onDrop: (n) => {
+      console.warn(`[ARCMOTION CAPTURE] screen chunk queue overflow, dropped ${n} oldest chunks`);
+    },
+  });
   recorder.ondataavailable = (e) => {
-    if (e.data && e.data.size > 0) chunks.push(e.data);
+    if (e.data && e.data.size > 0) chunkQueue.push(e.data);
   };
 
-  let recordingStartTime = 0;
-  await new Promise((resolve, reject) => {
-    recorder.onstart = () => {
-      recordingStartTime = Date.now();
-      resolve();
-    };
-    recorder.onerror = (e) => reject(e.error || new Error('MediaRecorder failed to start'));
-    try {
-      recorder.start(250);
-    } catch (err) {
-      reject(err);
-    }
-  });
+  beginCaptureMetrics(`screen@${capW}x${capH}@${fps}`, fps);
+  if (window.motion && window.motion.setCaptureActive) {
+    window.motion.setCaptureActive(true).catch(() => {});
+  }
 
-  const bounds = await window.motion.startRecording({
-    displayId,
-    recordingStartTime,
-  });
-  if (!bounds || !bounds.width || !bounds.height) {
-    throw new Error(
-      'Cursor tracking could not start (missing display bounds). ' +
-        'Auto-zoom needs cursor samples — please try again.'
-    );
+  let recordingStartTime = 0;
+  try {
+    await new Promise((resolve, reject) => {
+      recorder.onstart = () => {
+        recordingStartTime = Date.now();
+        resolve();
+      };
+      recorder.onerror = (e) => reject(e.error || new Error('MediaRecorder failed to start'));
+      try {
+        recorder.start(250);
+      } catch (err) {
+        reject(err);
+      }
+    });
+  } catch (err) {
+    for (const d of detachWatchers) d();
+    unregisterCaptureSession(screenSessionId);
+    if (micSessionId) unregisterCaptureSession(micSessionId);
+    endCaptureMetrics();
+    if (window.motion && window.motion.setCaptureActive) {
+      window.motion.setCaptureActive(false).catch(() => {});
+    }
+    stopStreamTracks(combined);
+    stopStreamTracks(micStream);
+    stopStreamTracks(videoStream);
+    throw err;
+  }
+
+  let bounds;
+  try {
+    bounds = await window.motion.startRecording({
+      displayId,
+      recordingStartTime,
+    });
+    if (!bounds || !bounds.width || !bounds.height) {
+      throw new Error(
+        'Cursor tracking could not start (missing display bounds). ' +
+          'Auto-zoom needs cursor samples — please try again.'
+      );
+    }
+  } catch (err) {
+    try {
+      if (recorder.state !== 'inactive') recorder.stop();
+    } catch (_) { /* ignore */ }
+    for (const d of detachWatchers) d();
+    unregisterCaptureSession(screenSessionId);
+    if (micSessionId) unregisterCaptureSession(micSessionId);
+    endCaptureMetrics();
+    if (window.motion && window.motion.setCaptureActive) {
+      window.motion.setCaptureActive(false).catch(() => {});
+    }
+    stopStreamTracks(combined);
+    stopStreamTracks(micStream);
+    stopStreamTracks(videoStream);
+    throw err;
   }
 
   const mimeType = mimePick.mime;
@@ -317,18 +388,34 @@ export async function startCapture(source, withMic, opts = {}) {
     qualityPreset: resolved.preset,
 
     async stop() {
-      const meta = await window.motion.stopRecording();
+      let meta = { cursor: [], clicks: [], mouseups: [], wheels: [], keys: [], duration: 0 };
+      try {
+        meta = await window.motion.stopRecording();
+      } catch (err) {
+        console.warn('stopRecording IPC failed', err);
+      }
 
       const blob = await new Promise((resolve) => {
         recorder.onstop = () =>
           resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
-        if (recorder.state !== 'inactive') recorder.stop();
-        else resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
+        try {
+          if (recorder.state !== 'inactive') recorder.stop();
+          else resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
+        } catch (_) {
+          resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
+        }
       });
 
-      for (const t of combined.getTracks()) t.stop();
-      if (micStream) for (const t of micStream.getTracks()) t.stop();
-      for (const t of videoStream.getTracks()) t.stop();
+      for (const d of detachWatchers) d();
+      stopStreamTracks(combined);
+      stopStreamTracks(micStream);
+      stopStreamTracks(videoStream);
+      unregisterCaptureSession(screenSessionId);
+      if (micSessionId) unregisterCaptureSession(micSessionId);
+      endCaptureMetrics();
+      if (window.motion && window.motion.setCaptureActive) {
+        window.motion.setCaptureActive(false).catch(() => {});
+      }
 
       return {
         videoBlob: blob,

@@ -5,7 +5,7 @@
 // and Stop / Restart / Cancel. On stop, the recording is handed off to the
 // main process (temp file) which opens the editor window.
 
-import { startCapture, acquireScreenStreamWithFallback } from './recorder.js';
+import { startCapture, acquireScreenStreamWithFallback, attachCaptureDrain, waitCaptureSettle } from './recorder.js';
 import {
   loadRecordingQuality,
   saveRecordingQuality,
@@ -18,6 +18,14 @@ import {
   mbpsFor,
   resolvePresetSettings,
 } from './engine/recordingquality.js';
+import {
+  registerCaptureSession,
+  unregisterCaptureSession,
+  makeBoundedChunkQueue,
+  watchTrackHealth,
+  stopStreamTracks,
+  noteMfReserveFailure,
+} from './engine/capturehealth.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -453,24 +461,45 @@ async function startWebcamCapture(deviceId) {
     },
     audio: false,
   });
+  const sessionId = registerCaptureSession('webcam', stream, `webcam:${deviceId}`);
   const mimeType = pickWebcamMime();
-  const rec = new MediaRecorder(stream, {
-    mimeType: mimeType || undefined,
-    videoBitsPerSecond: 8_000_000,
-  });
+  const detachWatchers = stream.getVideoTracks().map((t) => watchTrackHealth(t));
+  let rec;
+  try {
+    rec = new MediaRecorder(stream, {
+      mimeType: mimeType || undefined,
+      videoBitsPerSecond: 8_000_000,
+    });
+  } catch (err) {
+    for (const d of detachWatchers) d();
+    unregisterCaptureSession(sessionId);
+    stopStreamTracks(stream);
+    throw err;
+  }
   const chunks = [];
+  const chunkQueue = makeBoundedChunkQueue(chunks, {
+    onDrop: (n) => {
+      console.warn(`[ARCMOTION CAPTURE] webcam chunk queue overflow, dropped ${n} oldest chunks`);
+    },
+  });
   rec.ondataavailable = (e) => {
-    if (e.data && e.data.size > 0) chunks.push(e.data);
+    if (e.data && e.data.size > 0) chunkQueue.push(e.data);
   };
   rec.start(250);
   return {
     async stop() {
       const blob = await new Promise((resolve) => {
         rec.onstop = () => resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
-        if (rec.state !== 'inactive') rec.stop();
-        else resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
+        try {
+          if (rec.state !== 'inactive') rec.stop();
+          else resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
+        } catch (_) {
+          resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
+        }
       });
-      for (const t of stream.getTracks()) t.stop();
+      for (const d of detachWatchers) d();
+      stopStreamTracks(stream);
+      unregisterCaptureSession(sessionId);
       return blob;
     },
   };
@@ -526,11 +555,14 @@ async function beginRecording({ countdown = true } = {}) {
   stopMeter(); // release the mic so the recorder can grab it cleanly
 
   let screen = null;
+  let screenDrain = null;
+  let webcamRec = null;
   try {
     // Acquire the screen stream FIRST, inside the user-gesture window —
     // getDisplayMedia (cursor:'never' path) needs transient activation, which
-    // a 3s countdown would burn. The MediaRecorder only starts after the
-    // countdown, so no early frames are kept.
+    // a 3s countdown would burn. Attach a drain sink immediately so MF capture
+    // buffers are consumed during countdown (no MediaRecorder yet — early
+    // frames are not kept).
     const acquired = await acquireScreenStreamWithFallback(
       state.displaySource,
       state.quality,
@@ -538,6 +570,7 @@ async function beginRecording({ countdown = true } = {}) {
     );
     screen = acquired.screen;
     if (acquired.config) state.quality = saveRecordingQuality(acquired.config);
+    screenDrain = attachCaptureDrain(screen.stream, 'screen-pre-record');
 
     if (countdown) {
       await window.motion.runCountdown({
@@ -547,13 +580,13 @@ async function beginRecording({ countdown = true } = {}) {
     }
 
     // Webcam is fail-soft: recording proceeds without it on error.
-    let webcamRec = null;
     if (state.camId) {
       try {
         webcamRec = await startWebcamCapture(state.camId);
       } catch (err) {
         console.warn('Webcam capture failed', err);
         tbToast('Camera unavailable — recording without it.', 'info');
+        webcamRec = null;
       }
     }
 
@@ -562,6 +595,9 @@ async function beginRecording({ countdown = true } = {}) {
     // frame. This also arms the global stop/restart/cancel shortcuts in main.
     await hideRecorder();
 
+    // Keep the pre-record drain attached until MediaRecorder is live so MF
+    // buffers are never orphaned across hide/start. Video drain is
+    // non-exclusive and can overlap MediaRecorder briefly.
     const rec = await startCapture(
       state.displaySource,
       state.micId ? { deviceId: state.micId } : false,
@@ -572,17 +608,30 @@ async function beginRecording({ countdown = true } = {}) {
       }
     );
     screen = null; // ownership transferred to the recorder
+    if (screenDrain) {
+      await screenDrain.stop();
+      screenDrain = null;
+    }
     if (state.micId && !rec.micUsed) {
       tbToast('Microphone unavailable — recording without audio.', 'info');
     }
 
     state.recording = { rec, webcamRec, timer: startChipTimer() };
+    webcamRec = null; // ownership transferred
     setRecordingUI(true);
   } catch (err) {
     console.error('Could not start recording', err);
     tbToast(`Could not start recording: ${err.message || err}`);
+    if (screenDrain) {
+      try { await screenDrain.stop(); } catch (_) { /* ignore */ }
+      screenDrain = null;
+    }
     if (screen && screen.stream) {
-      for (const t of screen.stream.getTracks()) t.stop();
+      stopStreamTracks(screen.stream);
+    }
+    if (webcamRec) {
+      try { await webcamRec.stop(); } catch (_) { /* ignore */ }
+      webcamRec = null;
     }
     // Bring the toolbar back (and disarm the shortcuts) since capture failed.
     await showRecorder();
@@ -689,10 +738,12 @@ async function restartRecording() {
   try {
     await stopRecorders({ discard: true });
     setRecordingUI(false);
+    // Let Windows MF / DXGI release capture buffers before re-acquiring.
+    await waitCaptureSettle();
   } finally {
     state.busy = false;
   }
-  // Immediately start a fresh take (no countdown, per spec: "immediately").
+  // Fresh take without countdown (per spec: "immediately" after settle).
   await beginRecording({ countdown: false });
 }
 
@@ -774,6 +825,14 @@ document.addEventListener('DOMContentLoaded', () => {
       if (action === 'stop') stopAndHandoff();
       else if (action === 'restart') restartRecording();
       else if (action === 'cancel') cancelRecording();
+    });
+  }
+
+  // Dev/health: fold Chromium MF reserve failures into the capture summary
+  // without flooding the console (main already rate-limits its own warn).
+  if (window.motion && window.motion.onMfReserveFailure) {
+    window.motion.onMfReserveFailure(() => {
+      noteMfReserveFailure('ipc');
     });
   }
 

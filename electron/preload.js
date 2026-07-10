@@ -25,6 +25,14 @@ contextBridge.exposeInMainWorld('motion', {
   // ---- Phase 5: cursor-less capture + frame-by-frame export ----
   // Arm the desktop source that the next getDisplayMedia() call should get.
   armCapture: (sourceId) => ipcRenderer.invoke('capture:arm', { sourceId }),
+  // Capture-session active flag (pauses nonessential editor idle work).
+  setCaptureActive: (active) => ipcRenderer.invoke('capture:set-active', { active: !!active }),
+  getCaptureHealth: () => ipcRenderer.invoke('capture:get-health'),
+  onMfReserveFailure: (cb) => {
+    const listener = (_evt, payload) => cb(payload || {});
+    ipcRenderer.on('capture:mf-reserve-failure', listener);
+    return () => ipcRenderer.removeListener('capture:mf-reserve-failure', listener);
+  },
   // ffmpeg availability probe: { ok, path, reason }.
   ffmpegCheck: () => ipcRenderer.invoke('ffmpeg:check'),
   isDev: process.argv.includes('--dev'),

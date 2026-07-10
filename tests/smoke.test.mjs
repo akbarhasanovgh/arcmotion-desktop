@@ -28,6 +28,7 @@ test('engine modules import without errors', async () => {
     '../src/js/engine/segments.js',
     '../src/js/engine/exportmath.js',
     '../src/js/engine/compositor.js',
+    '../src/js/engine/capturehealth.js',
     '../src/js/recorder.js',
   ]) {
     const mod = await import(m);

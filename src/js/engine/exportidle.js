@@ -53,6 +53,17 @@ async function maybeRunIdlePrep(getProject, exportPrefs, hooks) {
     scheduleIdlePrep(getProject, exportPrefs, hooks);
     return;
   }
+  // Pause nonessential idle work while a live capture session is active
+  // (toolbar/classic recorder) to avoid GPU/CPU contention with MF capture.
+  try {
+    if (window.motion && window.motion.getCaptureHealth) {
+      const health = await window.motion.getCaptureHealth();
+      if (health && health.active) {
+        scheduleIdlePrep(getProject, exportPrefs, hooks);
+        return;
+      }
+    }
+  } catch (_) { /* ignore */ }
   const project = typeof getProject === 'function' ? getProject() : null;
   if (!project || !project.videoBlob) return;
   if (!window.motion || !window.motion.exportCachePut) return;

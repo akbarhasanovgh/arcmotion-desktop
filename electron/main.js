@@ -156,6 +156,7 @@ function createToolbarWindow() {
   try { toolbarWin.setIgnoreMouseEvents(true, { forward: true }); } catch (_) { /* unsupported */ }
   toolbarWin.loadFile(path.join(__dirname, '..', 'src', 'toolbar.html'));
   toolbarWin.on('closed', () => { toolbarWin = null; });
+  attachCaptureConsoleWatch(toolbarWin);
   if (process.argv.includes('--dev')) {
     toolbarWin.webContents.openDevTools({ mode: 'detach' });
   }
@@ -309,6 +310,7 @@ function createEditorWindow() {
       toolbarWin.show();
     }
   });
+  attachCaptureConsoleWatch(editorWin);
   if (process.argv.includes('--dev')) {
     editorWin.webContents.openDevTools({ mode: 'detach' });
   }
@@ -585,11 +587,70 @@ ipcMain.handle('toolbar:set-visible', (_evt, { visible } = {}) => {
 // display-media request handler above resolves to the armed source without
 // showing any picker UI.
 let armedCaptureSourceId = null;
+/** True while a MediaRecorder capture session is active (toolbar/classic). */
+let captureActive = false;
+/** Count of Chromium MF "Failed to reserve output capture buffer" observations. */
+let mfReserveFailureCount = 0;
+let mfReserveFailureLastAt = 0;
+
+const MF_RESERVE_RE = /Failed to reserve output capture buffer/i;
+
+function noteMfReserveFailure(source = 'main') {
+  mfReserveFailureCount += 1;
+  mfReserveFailureLastAt = Date.now();
+  // Rate-limited main-process breadcrumb (full summary is renderer-side).
+  if (mfReserveFailureCount === 1 || mfReserveFailureCount % 25 === 0) {
+    console.warn(
+      `[ARCMOTION CAPTURE] MF reserve failure #${mfReserveFailureCount} (${source})`
+    );
+  }
+  if (toolbarWin && !toolbarWin.isDestroyed()) {
+    try {
+      toolbarWin.webContents.send('capture:mf-reserve-failure', {
+        count: mfReserveFailureCount,
+        source,
+      });
+    } catch (_) { /* ignore */ }
+  }
+}
+
+function attachCaptureConsoleWatch(win) {
+  if (!win || win.isDestroyed()) return;
+  win.webContents.on('console-message', (_e, _level, message) => {
+    if (typeof message === 'string' && MF_RESERVE_RE.test(message)) {
+      noteMfReserveFailure('console-message');
+    }
+  });
+}
+
 ipcMain.handle('capture:arm', (_evt, { sourceId } = {}) => {
   if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   armedCaptureSourceId = sourceId || null;
   return { ok: true };
 });
+
+ipcMain.handle('capture:set-active', (_evt, { active } = {}) => {
+  captureActive = !!active;
+  if (!captureActive) {
+    // End-of-take: surface a compact main-process tally when failures were seen.
+    if (mfReserveFailureCount > 0) {
+      console.info(
+        `ARCMOTION CAPTURE HEALTH (main)\n` +
+          `  mf_reserve_failures: ${mfReserveFailureCount}` +
+          (mfReserveFailureLastAt
+            ? ` (last ${Date.now() - mfReserveFailureLastAt}ms ago)`
+            : '')
+      );
+    }
+  }
+  return { ok: true, active: captureActive };
+});
+
+ipcMain.handle('capture:get-health', () => ({
+  active: captureActive,
+  mfReserveFailures: mfReserveFailureCount,
+  mfReserveLastAt: mfReserveFailureLastAt,
+}));
 
 // --- IPC: list capturable sources -------------------------------------------
 ipcMain.handle('sources:list', async (_evt, opts = {}) => {
