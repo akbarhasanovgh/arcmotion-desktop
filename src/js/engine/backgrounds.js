@@ -174,8 +174,11 @@ export function paintCustomGradient(ctx, w, h, grad) {
 export function paintBackground(ctx, w, h, settings, tMs = 0) {
   if (settings.backgroundId === BG_VIDEO_ID && settings.bgVideo && settings.bgVideo.video) {
     const v = settings.bgVideo.video;
-    if (v.readyState >= 2) {
-      drawImageCover(ctx, v, w, h, settings.bgBlur || 0);
+    // Export may pass a VideoFrame or `__exportVideoFrame` wrapper; preview
+    // uses HTMLVideoElement (readyState ≥ 2).
+    const drawable = resolveBgDrawable(v);
+    if (drawable) {
+      drawImageCover(ctx, drawable, w, h, settings.bgBlur || 0);
     } else {
       ctx.fillStyle = '#111';
       ctx.fillRect(0, 0, w, h);
@@ -207,9 +210,27 @@ export function bgVideoLoopMs(bgDurationMs, tMs) {
   return Math.min(m, Math.max(0, bgDurationMs - 1));
 }
 
+/** Unwrap export VideoFrame wrappers; accept live <video> / ImageBitmap. */
+function resolveBgDrawable(v) {
+  if (!v) return null;
+  if (v.__exportVideoFrame) {
+    const f = v.__exportVideoFrame;
+    if (f && typeof f.closed === 'boolean' && f.closed) return null;
+    return f || null;
+  }
+  if (typeof VideoFrame !== 'undefined' && v instanceof VideoFrame) {
+    if (typeof v.closed === 'boolean' && v.closed) return null;
+    return v;
+  }
+  if (typeof v.readyState === 'number' && v.readyState < 2) return null;
+  return v;
+}
+
 function drawImageCover(ctx, img, w, h, blur = 0) {
-  const iw = img.naturalWidth || img.videoWidth || img.width;
-  const ih = img.naturalHeight || img.videoHeight || img.height;
+  const iw = img.naturalWidth || img.videoWidth || img.displayWidth
+    || img.codedWidth || img.width;
+  const ih = img.naturalHeight || img.videoHeight || img.displayHeight
+    || img.codedHeight || img.height;
   if (!iw || !ih) {
     ctx.fillStyle = '#111';
     ctx.fillRect(0, 0, w, h);

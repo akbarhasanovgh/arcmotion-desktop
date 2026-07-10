@@ -1,9 +1,16 @@
 // exportcache.js — encoded segment cache + dirty-range invalidation.
 // Pure helpers (hashing / ranges) are unit-tested; persistence goes through IPC.
+//
+// SEGMENT CACHE STATUS (Step 7 — intentionally DISABLED for final export):
+// Do NOT re-enable until the uncached sequential path is strong AND the old
+// stutter root cause is fully understood. Prior failures:
+//   1) Mid-stream VideoEncoder.flush + annex-B segment concat → ~1–2s hitch
+//   2) ffmpeg `-f h264` remux mis-split AUs at HW IDR boundaries → stutter
+// Final export uses one continuous encode → in-process AVCC MP4 (avcMp4.js).
+// Cache helpers remain for idle prep / future dirty-range work only.
 
 /** Default segment length for cache tiles (ms of edit/timeline time).
- * NOTE: Final MP4 export no longer assembles these tiles (see exporter.js) —
- * mid-stream VideoEncoder.flush + annex-B concat caused ~1–2s playback stutter.
+ * NOTE: Final MP4 export does not assemble these tiles (see exporter.js).
  */
 export const CACHE_SEGMENT_MS = 2000;
 

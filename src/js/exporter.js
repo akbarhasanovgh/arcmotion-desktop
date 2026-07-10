@@ -6,14 +6,17 @@
 //   3) FALLBACK_RGBA_FFMPEG — getImageData + raw RGBA IPC (LOUD diagnostics only)
 //
 // Export modes (UI):
-//   • High quality (default) — prefer software H.264 + higher bitrate / quality latency
+//   • High quality (default) — DeviceExportProfile: HW H.264 if visual stress passes,
+//     else software. Never silent HW.
 //   • Fast — prefer hardware encode when available (warning: rare zoom artifacts)
 // Both keep the in-process AVCC muxer (never ffmpeg elementary remux / -f h264).
 //
+// Clock: deterministic offline timelineTime = i / outputFPS — no wall-clock,
+// playbackRate, rAF, or 16× pacing. Only wait for decode/compose/encoder/IPC.
+//
 // Phases 3–7: idle prep scaffold + independent audio prep.
-// Encoded segment-cache assembly is intentionally off (see runHybridExport).
-// H.264 is muxed in-process from AVCC samples (not ffmpeg annex-B remux) —
-// raw `-f h264` mis-split AUs at ~1s HW IDR boundaries and caused stutter.
+// Encoded segment-cache assembly is intentionally DISABLED (see exportcache.js
+// Step 7 notes + runHybridExport). H.264 is muxed in-process from AVCC samples.
 
 import { renderFrame, cameraFor } from './engine/compositor.js';
 import { BG_VIDEO_ID, bgVideoLoopMs, DEFAULT_BACKGROUND_ID } from './engine/backgrounds.js';
@@ -50,6 +53,7 @@ import {
   logExportDiagnostics,
   formatTimingSummary,
 } from './engine/exportdiag.js';
+import { getOrBuildDeviceExportProfile } from './engine/deviceprofile.js';
 import { notifyEditorBusy, scheduleIdlePrep } from './engine/exportidle.js';
 
 export { baseDims, resolveDims, exportBitrate };
@@ -290,14 +294,14 @@ const VP9_CODEC_CANDIDATES = [
  * Probe VideoEncoder until a supported config is found.
  * Ladder (never skip to RGBA while any of these work):
  *   Fast mode: H.264 hardware → software → VP9
- *   High mode: H.264 software → hardware → VP9  (SW default — no silent HW)
+ *   High mode: if DeviceExportProfile.highAllowsHardware → HW first; else SW first
  * Both keep AVCC when possible for the in-process MP4 muxer.
  *
  * @param {number} width
  * @param {number} height
  * @param {number} fps
  * @param {string} quality
- * @param {{ camera?: boolean, zoom?: boolean, mode?: string }} bitrateOpts
+ * @param {{ camera?: boolean, zoom?: boolean, mode?: string, allowHardwareHigh?: boolean }} bitrateOpts
  */
 async function probeWebCodecsEncoder(width, height, fps, quality, bitrateOpts) {
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
@@ -315,6 +319,7 @@ async function probeWebCodecsEncoder(width, height, fps, quality, bitrateOpts) {
 
   const mode = (bitrateOpts && bitrateOpts.mode) === 'fast' ? 'fast' : 'quality';
   const isFast = mode === 'fast';
+  const allowHwHigh = !!(bitrateOpts && bitrateOpts.allowHardwareHigh);
   const targetBr = exportBitrate(w, h, fps, quality, { ...bitrateOpts, mode });
   // Try full budget first across encoders; only then fall back. Never accept a
   // half-rate HW config while a full-rate SW config would have worked.
@@ -326,8 +331,8 @@ async function probeWebCodecsEncoder(width, height, fps, quality, bitrateOpts) {
   // Never prefer realtime first — it may drop frames under load (glitches).
   // realtime is last-resort only if quality latency is unsupported.
   const latencyModes = ['quality', 'realtime'];
-  // Fast: HW first for throughput. High: SW first (macroblock-safe under zoom).
-  const hwModes = isFast
+  // Fast: always HW-first. High: HW-first only when DeviceExportProfile passed.
+  const hwModes = (isFast || allowHwHigh)
     ? ['prefer-hardware', 'no-preference', 'prefer-software']
     : ['prefer-software', 'prefer-hardware', 'no-preference'];
 
@@ -390,12 +395,14 @@ async function probeWebCodecsEncoder(width, height, fps, quality, bitrateOpts) {
         bitrate,
         mode,
         avcFormat: family === 'avc' ? avcFormat : undefined,
+        allowHardwareHigh: allowHwHigh,
       };
       console.log(
         `WebCodecs encoder [${mode}]: ${family.toUpperCase()} ${w}×${h}@${fps} `
         + `${hardwareAcceleration} ${latencyMode}/${bitrateMode} `
         + `bitrate=${bitrate} codec=${codec}`
         + (family === 'avc' ? ` format=${avcFormat}` : '')
+        + (!isFast ? ` highHw=${allowHwHigh}` : '')
       );
       return result;
     } catch (err) {
@@ -426,7 +433,7 @@ async function probeWebCodecsEncoder(width, height, fps, quality, bitrateOpts) {
   }
 
   // 3) VP9 software — OpenH264 cannot do 8K; libvpx WebCodecs can.
-  const vp9Hw = isFast
+  const vp9Hw = (isFast || allowHwHigh)
     ? ['prefer-hardware', 'no-preference', 'prefer-software']
     : ['prefer-software', 'no-preference', 'prefer-hardware'];
   for (const codec of VP9_CODEC_CANDIDATES) {
@@ -459,6 +466,95 @@ async function validateEncoderConfigure(config) {
   } finally {
     try { if (enc) enc.close(); } catch (_) { /* ignore */ }
   }
+}
+
+/**
+ * Step 5 — micro-benchmark encode queue depths on a tiny canvas.
+ * If the encoder drains quickly, allow a deeper queue so VideoFrame/composite
+ * stay overlapped (reduces encodeQueueWaitMs starvation).
+ */
+async function benchmarkEncodeQueueDepth(baseConfig, outW, outH, fps) {
+  if (!baseConfig || typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
+    return null;
+  }
+  const w = 64;
+  const h = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (!ctx) return null;
+
+  const cfg = {
+    ...baseConfig,
+    width: w,
+    height: h,
+    framerate: fps || 60,
+    bitrate: Math.min(baseConfig.bitrate || 2_000_000, 2_000_000),
+  };
+  if (baseConfig.avc) cfg.avc = { ...baseConfig.avc };
+
+  let enc;
+  let err = null;
+  let produced = 0;
+  try {
+    enc = new VideoEncoder({
+      output() { produced += 1; },
+      error(e) { err = e; },
+    });
+    enc.configure(cfg);
+  } catch (_) {
+    return null;
+  }
+
+  const n = 12;
+  const t0 = performance.now();
+  for (let i = 0; i < n; i++) {
+    ctx.fillStyle = i % 2 ? '#222' : '#ddd';
+    ctx.fillRect(0, 0, w, h);
+    const vf = new VideoFrame(canvas, {
+      timestamp: Math.round((i * 1_000_000) / (fps || 60)),
+      duration: Math.round(1_000_000 / (fps || 60)),
+      alpha: 'discard',
+    });
+    try {
+      enc.encode(vf, { keyFrame: i === 0 });
+    } finally {
+      try { vf.close(); } catch (_) { /* ignore */ }
+    }
+  }
+  try {
+    await enc.flush();
+  } catch (_) { /* ignore */ }
+  try { enc.close(); } catch (_) { /* ignore */ }
+  const ms = performance.now() - t0;
+  if (err || produced < n * 0.5) {
+    return {
+      encodeQueueLimit: 40,
+      encodedBatch: 24,
+      maxPendingWrites: 5,
+      reason: 'encoder slow/unstable — conservative queues',
+    };
+  }
+  const fpsEff = (n / Math.max(1, ms)) * 1000;
+  // Fast drain → deeper queues (overlap decode/composite with encode+IPC).
+  if (fpsEff >= 200) {
+    return {
+      encodeQueueLimit: Math.min(96, Math.max(64, Math.round(outW * outH > 1920 * 1080 ? 72 : 96))),
+      encodedBatch: 64,
+      maxPendingWrites: 10,
+      reason: `fast drain ~${fpsEff.toFixed(0)} fps micro`,
+    };
+  }
+  if (fpsEff >= 80) {
+    return {
+      encodeQueueLimit: 64,
+      encodedBatch: 48,
+      maxPendingWrites: 8,
+      reason: `medium drain ~${fpsEff.toFixed(0)} fps micro`,
+    };
+  }
+  return null;
 }
 
 function chunkToArrayBuffer(chunk) {
@@ -529,6 +625,35 @@ async function demuxBlobSource(blob) {
   return { packets, meta };
 }
 
+/** Demux video-background blob/URL for SequentialSourceDecoder. */
+async function demuxBgVideoSource(settings) {
+  const bv = settings && settings.bgVideo;
+  if (!bv) return null;
+  let blob = bv.blob || null;
+  if (!blob && bv.url) {
+    try {
+      const res = await fetch(bv.url);
+      if (!res.ok) return null;
+      blob = await res.blob();
+    } catch (_) {
+      return null;
+    }
+  }
+  return demuxBlobSource(blob);
+}
+
+/** LOUD FALLBACK_RGBA_FFMPEG announcement — never silent. */
+function announceFallbackRgba(reason, toast) {
+  const msg = `FALLBACK_RGBA_FFMPEG: ${reason}`;
+  console.error('!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!');
+  console.error('!!  FALLBACK_RGBA_FFMPEG — SLOW PATH (getImageData + raw RGBA IPC)');
+  console.error(`!!  Exact reason: ${reason}`);
+  console.error('!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!');
+  try {
+    if (toast) toast(msg, 'error');
+  } catch (_) { /* ignore */ }
+}
+
 // --------------------- Hybrid export ----------------------------------------
 
 async function runHybridExport(project, toast, o, destPath) {
@@ -558,6 +683,7 @@ async function runHybridExport(project, toast, o, destPath) {
   let bgVid = null;
   let mainDecoder = null;
   let camDecoder = null;
+  let bgDecoder = null;
   let videoEncoder = null;
 
   try {
@@ -570,8 +696,31 @@ async function runHybridExport(project, toast, o, destPath) {
       mode: exportMode,
     };
     const deviceTier = detectDeviceCapability();
-    const pipeLimits = exportPipelineLimits(exportMode, deviceTier);
     diag.deviceTier = deviceTier;
+
+    // Step 4 — DeviceExportProfile: qualify HW for High (cached by GPU/driver).
+    let deviceProfile = null;
+    if (!isFastMode) {
+      setStatus('Qualifying hardware encoder for High…', 0.01);
+      const tProf0 = performance.now();
+      try {
+        deviceProfile = await getOrBuildDeviceExportProfile();
+      } catch (err) {
+        deviceProfile = {
+          highAllowsHardware: false,
+          reason: `DeviceExportProfile failed (${err && err.message || err}) — High keeps software`,
+        };
+      }
+      diag.probeMs += performance.now() - tProf0;
+      diag.hwProfileReason = deviceProfile.reason || '';
+      console.log(
+        `DeviceExportProfile: highAllowsHardware=${!!deviceProfile.highAllowsHardware}`
+        + ` cache=${!!deviceProfile.fromCache} — ${deviceProfile.reason || ''}`
+      );
+    } else {
+      diag.hwProfileReason = 'Fast mode: HW-first (no High visual gate)';
+    }
+    bitrateOpts.allowHardwareHigh = !!(deviceProfile && deviceProfile.highAllowsHardware);
 
     const tProbe0 = performance.now();
     const encoderProbe = await probeWebCodecsEncoder(outW, outH, o.fps, o.quality, bitrateOpts);
@@ -584,8 +733,18 @@ async function runHybridExport(project, toast, o, destPath) {
       s.outputH = outH;
     }
 
-    // Prefer HW decode in Fast mode for throughput; High keeps SW-first (safer).
+    // Prefer HW decode in Fast mode for throughput; High keeps SW-first (safer
+    // under dual-source). Validated High+HW encode still uses SW-first decode.
     const decodeOpts = { preferHardware: isFastMode };
+
+    // When High uses validated HW encode, use Fast-tier queue depths (HW drains
+    // faster — measured bottleneck: encodeQueueWait / IPC).
+    const pipeMode = (!isFastMode && bitrateOpts.allowHardwareHigh
+      && useWebCodecsEncode
+      && String(encoderProbe.hardwareAcceleration || '').includes('hardware'))
+      ? 'fast'
+      : exportMode;
+    const pipeLimits = exportPipelineLimits(pipeMode, deviceTier);
 
     // Try sequential demux+VideoDecoder first.
     setStatus('Demuxing source for sequential decode…', 0.02);
@@ -632,17 +791,14 @@ async function runHybridExport(project, toast, o, destPath) {
       diag.tiedTo16xPlayback = false;
       diag.fallbackReason = (encoderProbe && encoderProbe.reason)
         || 'WebCodecs VideoEncoder unavailable — raw RGBA → ffmpeg (SLOW)';
-      console.error(`FALLBACK PATH: ${diag.fallbackReason}`);
-      if (isDevBuild()) {
-        toast('FALLBACK PATH: RGBA/ffmpeg (WebCodecs encoder unavailable)', 'error');
-      }
+      announceFallbackRgba(diag.fallbackReason, toast);
     }
 
     const modeLabel = isFastMode ? 'Fast' : 'High quality';
-    if (isDevBuild()) {
-      const engLabel = diag.engine.startsWith('FAST')
-        ? `${modeLabel} · ${diag.engine} (${diag.codecFamily || 'avc'}/${diag.hardwareEncoder ? 'HW' : 'SW'})`
-        : `FALLBACK PATH: ${diag.fallbackReason}`;
+    if (diag.engine === 'FALLBACK_RGBA_FFMPEG') {
+      setStatus(`FALLBACK_RGBA_FFMPEG: ${diag.fallbackReason}`, 0.03);
+    } else if (isDevBuild()) {
+      const engLabel = `${modeLabel} · ${diag.engine} (${diag.codecFamily || 'avc'}/${diag.hardwareEncoder ? 'HW' : 'SW'})`;
       setStatus(engLabel, 0.03);
       console.log(`Export engine: ${engLabel}`);
     } else {
@@ -668,10 +824,20 @@ async function runHybridExport(project, toast, o, destPath) {
       }
     }
 
+    // Video background: sequential decode for continuous regions (loop wrap =
+    // discontinuity → SequentialSourceDecoder keyframe reset).
+    if (bgVid && mainDecoder && useWebCodecsEncode) {
+      const tBgDemux0 = performance.now();
+      const bgDemux = await demuxBgVideoSource(s);
+      diag.demuxMs += performance.now() - tBgDemux0;
+      if (bgDemux) {
+        bgDecoder = await SequentialSourceDecoder.create(bgDemux.packets, bgDemux.meta, decodeOpts);
+      }
+    }
+
     const segments = ensureSegments(project);
     const keptMs = Math.max(100, totalKeptMs(segments));
     const totalFrames = frameCountFor(keptMs, o.fps);
-    const frameDur = 1000 / o.fps;
     const frameBytes = outW * outH * 4;
     // Per-frame duration for VideoFrame.duration; PTS uses exact n/fps below.
     const frameDurationUs = durUs(o.fps);
@@ -679,17 +845,33 @@ async function runHybridExport(project, toast, o, destPath) {
     const frameTimestampUs = (n) => ptsUs(n, o.fps);
     const gopFrames = exportGopFrames(o.fps, exportMode);
     // Device-aware queues: keep decode/composite overlapping encode (no tiny stalls).
-    const encodeQueueLimit = pipeLimits.encodeQueueLimit;
-    const ENCODED_BATCH = pipeLimits.encodedBatch;
-    const MAX_PENDING_WRITES = pipeLimits.maxPendingWrites;
+    // Step 5: when High uses validated HW, pipeLimits already use Fast depths.
+    let encodeQueueLimit = pipeLimits.encodeQueueLimit;
+    let ENCODED_BATCH = pipeLimits.encodedBatch;
+    let MAX_PENDING_WRITES = pipeLimits.maxPendingWrites;
+
+    // Micro-benchmark encode queue depth when VideoFrame/wait dominate risk
+    // (High+SW or first export). Prefer deeper queues if encoder drains fast.
+    if (useWebCodecsEncode && typeof VideoEncoder !== 'undefined') {
+      const tuned = await benchmarkEncodeQueueDepth(encoderProbe.config, outW, outH, o.fps);
+      if (tuned && tuned.encodeQueueLimit > encodeQueueLimit) {
+        encodeQueueLimit = tuned.encodeQueueLimit;
+        ENCODED_BATCH = Math.max(ENCODED_BATCH, tuned.encodedBatch);
+        MAX_PENDING_WRITES = Math.max(MAX_PENDING_WRITES, tuned.maxPendingWrites);
+        console.log(
+          `Encode queue benchmark: queue=${encodeQueueLimit} batch=${ENCODED_BATCH} `
+          + `pendingWrites=${MAX_PENDING_WRITES} (${tuned.reason})`
+        );
+      }
+    }
     console.log(
-      `Export pipeline limits [${exportMode}/${deviceTier}]: `
+      `Export pipeline limits [${pipeMode}/${deviceTier}]: `
       + `queue=${encodeQueueLimit} batch=${ENCODED_BATCH} pendingWrites=${MAX_PENDING_WRITES}`
     );
 
-    // Segment-cache assembly DISABLED for final export (flush+concat was one
-    // stutter source). Remaining ~1s hitch was ffmpeg annex-B remux at HW IDRs
-    // — fixed by in-process AVCC MP4 mux (see electron/avcMp4.js).
+    // Segment-cache assembly DISABLED for final export (Step 7).
+    // Old stutter: mid-stream flush + annex-B concat, then ffmpeg -f h264 at HW IDRs.
+    // Uncached continuous encode + AVCC mux is the supported path.
     let audioPrep = null;
     if (project.hasAudio && segments.length === 1) {
       audioPrep = (async () => {
@@ -755,6 +937,7 @@ async function runHybridExport(project, toast, o, destPath) {
     if (audioPrep && window.motion.exportPrepareAudio) {
       audioPrep = audioPrep.then(async (prep) => {
         if (!prep || prep.multiSegment || !prep.srcBuf) return prep;
+        const tPrep0 = performance.now();
         try {
           const res = await window.motion.exportPrepareAudio(jobId, prep.srcBuf, {
             inMs: prep.inMs, outMs: prep.outMs, format: 'mp4',
@@ -762,6 +945,8 @@ async function runHybridExport(project, toast, o, destPath) {
           return { ...prep, prepared: res && res.ok };
         } catch (_) {
           return prep;
+        } finally {
+          diag.audioPrepareMs += performance.now() - tPrep0;
         }
       });
     }
@@ -779,7 +964,7 @@ async function runHybridExport(project, toast, o, destPath) {
       pendingDescription = null;
       pendingWriteCount += 1;
       encodedWriteChain = encodedWriteChain.then(async () => {
-        const tIpc0 = performance.now();
+        const tFlush0 = performance.now();
         try {
           const res = await window.motion.exportWriteEncoded(jobId, chunks, description);
           if (!res || !res.ok) {
@@ -787,7 +972,7 @@ async function runHybridExport(project, toast, o, destPath) {
             throw new Error((res && res.reason) || 'encoder rejected a chunk');
           }
         } finally {
-          diag.ipcWriteMs += performance.now() - tIpc0;
+          diag.encodedChunkFlushMs += performance.now() - tFlush0;
           pendingWriteCount = Math.max(0, pendingWriteCount - 1);
         }
       }).catch((err) => {
@@ -873,33 +1058,57 @@ async function runHybridExport(project, toast, o, destPath) {
       if (cancelled) return false;
       if (encodeError) throw encodeError;
 
-      const editT = Math.min(keptMs - 0.5, (n + 0.5) * frameDur);
+      // Deterministic offline clock — timelineTime = i / outputFPS (ms).
+      // No wall-clock / playbackRate / rAF / 16× pacing.
+      const editT = Math.min(keptMs - 0.5, (n / o.fps) * 1000);
       const srcT = editToSourceMs(segments, editT);
       const bgT = bgVid ? bgVideoLoopMs(bgVid.durationMs, srcT) : 0;
 
-      const tDecode0 = performance.now();
       let exportProject;
       // Owned VideoFrames from SequentialSourceDecoder.frameAt — close after
       // composite (and never share across further async work without cloning).
       let mainFrame = null;
       let camFrame = null;
+      let bgFrame = null;
 
       try {
         if (mainDecoder) {
-          // Parallelize screen + cam (+ bg seek) — was sequential and doubled
-          // decode wall time on dual-source projects.
-          const mainP = mainDecoder.frameAt(srcT);
+          // Parallelize screen + cam + bg — sequential decoders, seek only on
+          // discontinuities (clip cuts / bg loop wrap handled inside decoder).
+          const tMain0 = performance.now();
+          const mainP = mainDecoder.frameAt(srcT).then((f) => {
+            diag.mainDecodeMs += performance.now() - tMain0;
+            return f;
+          });
           let camP = Promise.resolve(null);
           if (project.webcam) {
             if (camDecoder) {
-              camP = camDecoder.frameAt(srcT);
+              const tCam0 = performance.now();
+              camP = camDecoder.frameAt(srcT).then((f) => {
+                diag.cameraDecodeMs += performance.now() - tCam0;
+                return f;
+              });
             } else if (camVideo) {
-              camP = seekVideoHard(camVideo, srcT, 120, SECONDARY_SEEK_OPTS).then(() => null);
+              const tCam0 = performance.now();
+              camP = seekVideoHard(camVideo, srcT, 120, SECONDARY_SEEK_OPTS).then(() => {
+                diag.cameraDecodeMs += performance.now() - tCam0;
+                return null;
+              });
             }
           }
-          const bgP = bgEl
-            ? seekVideoHard(bgEl, bgT, 120, SECONDARY_SEEK_OPTS)
-            : Promise.resolve();
+          let bgP = Promise.resolve();
+          if (bgDecoder) {
+            const tBg0 = performance.now();
+            bgP = bgDecoder.frameAt(bgT).then((f) => {
+              diag.backgroundSeekMs += performance.now() - tBg0;
+              bgFrame = f;
+            });
+          } else if (bgEl) {
+            const tBg0 = performance.now();
+            bgP = seekVideoHard(bgEl, bgT, 120, SECONDARY_SEEK_OPTS).then(() => {
+              diag.backgroundSeekMs += performance.now() - tBg0;
+            });
+          }
           const [mainF, camF] = await Promise.all([mainP, camP]);
           await bgP;
           mainFrame = mainF;
@@ -918,12 +1127,17 @@ async function runHybridExport(project, toast, o, destPath) {
               webcam = { ...project.webcam, video: camVideo };
             }
           }
-          diag.decodeMs += performance.now() - tDecode0;
           exportProject = { ...project, video: mainSrc, webcam };
         } else {
+          const tDec0 = performance.now();
           await seekVideoHard(video, srcT, 2000);
+          diag.mainDecodeMs += performance.now() - tDec0;
+          const tSec0 = performance.now();
           await seekSecondarySources(camVideo, bgEl, srcT, bgT);
-          diag.decodeMs += performance.now() - tDecode0;
+          // Attribute secondary seek time to cam/bg roughly.
+          const secMs = performance.now() - tSec0;
+          if (camVideo) diag.cameraDecodeMs += secMs * (bgEl ? 0.5 : 1);
+          if (bgEl) diag.backgroundSeekMs += secMs * (camVideo ? 0.5 : 1);
           diag.perFrameSeek = true;
           exportProject = {
             ...project,
@@ -932,7 +1146,14 @@ async function runHybridExport(project, toast, o, destPath) {
           };
         }
 
-        if (bgVid) s.bgVideo = { ...s.bgVideo, video: bgVid.video };
+        if (bgDecoder && bgFrame) {
+          s.bgVideo = {
+            ...s.bgVideo,
+            video: videoFrameAsSource(bgFrame, bgDecoder.meta),
+          };
+        } else if (bgVid) {
+          s.bgVideo = { ...s.bgVideo, video: bgVid.video };
+        }
 
         const tComp0 = performance.now();
         // Fresh composite every frame while source VideoFrames are still open.
@@ -942,8 +1163,10 @@ async function runHybridExport(project, toast, o, destPath) {
       } finally {
         closeVideoFrame(mainFrame);
         closeVideoFrame(camFrame);
+        closeVideoFrame(bgFrame);
         mainFrame = null;
         camFrame = null;
+        bgFrame = null;
       }
 
       const camNow = cameraFor(exportProject, srcT, s);
@@ -989,13 +1212,13 @@ async function runHybridExport(project, toast, o, destPath) {
           delete vfInit.colorSpace;
           vf = new VideoFrame(canvas, vfInit);
         }
-        diag.videoFrameMs += performance.now() - tVf0;
+        diag.videoFrameCreateMs += performance.now() - tVf0;
         try {
           // Backpressure without per-frame flush or setTimeout spin.
           if (videoEncoder.encodeQueueSize > encodeQueueLimit) {
             const tWait0 = performance.now();
             await waitForEncodeQueue(videoEncoder, encodeQueueLimit);
-            diag.encodeWaitMs += performance.now() - tWait0;
+            diag.encodeQueueWaitMs += performance.now() - tWait0;
             if (encodeError) throw encodeError;
           }
           // Force IDR on GOP boundary + large camera discontinuities.
@@ -1004,7 +1227,7 @@ async function runHybridExport(project, toast, o, destPath) {
           // encode() copies synchronously before return; close only after.
           const tCall0 = performance.now();
           videoEncoder.encode(vf, { keyFrame });
-          diag.encodeCallMs += performance.now() - tCall0;
+          diag.encodeSubmitMs += performance.now() - tCall0;
         } finally {
           closeVideoFrame(vf);
         }
@@ -1013,7 +1236,7 @@ async function runHybridExport(project, toast, o, destPath) {
         if (pendingWriteCount >= MAX_PENDING_WRITES) {
           const tIpcWait0 = performance.now();
           await encodedWriteChain;
-          diag.ipcWriteMs += performance.now() - tIpcWait0;
+          diag.ipcBackpressureMs += performance.now() - tIpcWait0;
           if (encodeError) throw encodeError;
         }
       } else {
@@ -1038,7 +1261,9 @@ async function runHybridExport(project, toast, o, destPath) {
         const elapsed = performance.now() - wall0;
         const effFps = elapsed > 0 ? ((n + 1) / elapsed) * 1000 : 0;
         const rt = o.fps > 0 ? effFps / o.fps : 0;
-        const banner = isDevBuild() ? `${diag.engine} · ` : '';
+        const banner = isDevBuild() || diag.engine === 'FALLBACK_RGBA_FFMPEG'
+          ? `${diag.engine} · `
+          : '';
         setStatus(
           `${banner}${modeLabel}: frame ${n + 1}/${totalFrames} `
           + `(${Math.round(progress * 100)}%) · ${effFps.toFixed(0)} fps `
@@ -1050,6 +1275,7 @@ async function runHybridExport(project, toast, o, destPath) {
     }
 
     // One continuous encode: exactly one canvas frame per index at t = n/fps.
+    // Offline clock only — never pace to wall-clock or 16× playback.
     for (let n = 0; n < totalFrames; n++) {
       const ok = await renderOneFrame(n, n === 0);
       if (!ok) break;
@@ -1068,14 +1294,15 @@ async function runHybridExport(project, toast, o, destPath) {
       return;
     }
 
-    const tMux0 = performance.now();
     if (useWebCodecsEncode) {
       setStatus('Flushing encoder…', 0.965);
+      const tFlushEnc0 = performance.now();
       await videoEncoder.flush();
       videoEncoder.close();
       videoEncoder = null;
       await flushEncoded();
       await encodedWriteChain;
+      diag.encoderFlushMs += performance.now() - tFlushEnc0;
       if (encodeError) throw encodeError;
 
       setStatus('Packaging MP4…', 0.97);
@@ -1084,7 +1311,9 @@ async function runHybridExport(project, toast, o, destPath) {
           `Encode chunk count ${encodedChunkCount} ≠ rendered frames ${totalFrames}`
         );
       }
+      const tMux0 = performance.now();
       const end = await window.motion.exportEndEncoded(jobId, totalFrames);
+      diag.mp4FinalizeMs += performance.now() - tMux0;
       if (!end || !end.ok) {
         jobId = null;
         throw new Error((end && end.reason) || 'encoding failed');
@@ -1097,16 +1326,16 @@ async function runHybridExport(project, toast, o, destPath) {
     } else {
       if (pendingWrite) await pendingWrite;
       setStatus('Finalizing encode…', 0.97);
+      const tMux0 = performance.now();
       const end = await window.motion.exportEndFrames(jobId);
+      diag.mp4FinalizeMs += performance.now() - tMux0;
       if (!end || !end.ok) {
         jobId = null;
         throw new Error((end && end.reason) || 'encoding failed');
       }
     }
-    diag.muxMs += performance.now() - tMux0;
 
     if (project.hasAudio && window.motion.exportMuxAudio) {
-      const tAudio0 = performance.now();
       const prep = audioPrep ? await audioPrep : null;
       if (prep && prep.multiSegment) {
         toast('Exported without audio — audio is only muxed for un-split clips in this build.', 'info');
@@ -1115,9 +1344,11 @@ async function runHybridExport(project, toast, o, destPath) {
           setStatus('Adding audio…', 0.98);
           const seg = segments[0];
           const srcBuf = (prep && prep.srcBuf) || await project.videoBlob.arrayBuffer();
+          const tAudio0 = performance.now();
           const mux = await window.motion.exportMuxAudio(jobId, srcBuf, {
             inMs: seg.inMs, outMs: seg.outMs, format: 'mp4',
           });
+          diag.audioMuxMs += performance.now() - tAudio0;
           if (!mux || !mux.ok) {
             toast(`Exported without audio (${(mux && mux.reason) || 'mux failed'}).`, 'info');
           }
@@ -1128,11 +1359,12 @@ async function runHybridExport(project, toast, o, destPath) {
       } else {
         toast('Exported without audio — audio is only muxed for un-split clips in this build.', 'info');
       }
-      diag.audioMs += performance.now() - tAudio0;
     }
 
     setStatus('Saving…', 0.99);
+    const tSave0 = performance.now();
     const saved = await window.motion.exportSaveResult(jobId, exportFileName(project, 'mp4'));
+    diag.finalFileWriteMs += performance.now() - tSave0;
     jobId = null;
     if (saved && saved.ok) {
       project.hasExported = true;
@@ -1147,6 +1379,15 @@ async function runHybridExport(project, toast, o, destPath) {
     diag.cacheHits = 0;
     diag.cacheMisses = 0;
     diag.targetFps = o.fps;
+    // Secondary hard-seek only when sequential demux failed for that source.
+    if (mainDecoder && ((bgVid && !bgDecoder) || (project.webcam && camVideo && !camDecoder))) {
+      console.warn(
+        'Export secondary hard-seek: '
+        + `${bgVid && !bgDecoder ? 'bg-video ' : ''}`
+        + `${project.webcam && camVideo && !camDecoder ? 'camera ' : ''}`
+        + '(continuous regions still prefer SequentialSourceDecoder when demux works)'
+      );
+    }
     const finalDiag = finalizeDiagnostics(diag, totalFrames, performance.now() - wall0, o.fps);
     logExportDiagnostics(finalDiag, { isDev: isDevBuild() });
     showExportTimingSummary(finalDiag);
@@ -1169,6 +1410,7 @@ async function runHybridExport(project, toast, o, destPath) {
     cancelBtn.removeEventListener('click', onCancel);
     if (mainDecoder) mainDecoder.close();
     if (camDecoder) camDecoder.close();
+    if (bgDecoder) bgDecoder.close();
     if (video) video.src = '';
     if (camVideo) camVideo.src = '';
     if (bgVid) bgVid.video.src = '';
@@ -1201,7 +1443,7 @@ export function openExportDialog(project, toast) {
     if (hint) {
       hint.textContent = fast
         ? 'Faster. Hardware encode + higher bitrate; extra keyframes on zoom. Rare artifacts still possible on extreme motion.'
-        : 'Best quality, fewer artifacts. Software encode preferred. Slower.';
+        : 'Best quality. Hardware encode if this GPU passes ArcMotion visual stress; otherwise software. Slower when SW.';
       hint.style.color = fast ? '#d4a017' : '#6e6e73';
     }
   };
@@ -1318,7 +1560,7 @@ function ensureDialog() {
             <span>
               <strong style="color:#f2f2f5;font-size:13px;">High quality</strong>
               <span style="display:block;color:#6e6e73;font-size:11.5px;margin-top:2px;line-height:1.35;">
-                Best quality, fewer artifacts. Software encode preferred. Slower.
+                Best quality. Hardware if this GPU passes visual stress; else software.
               </span>
             </span>
           </label>

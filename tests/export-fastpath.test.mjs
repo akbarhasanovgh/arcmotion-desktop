@@ -227,14 +227,20 @@ test('diagnostics report includes required fields', () => {
       hardwareEncoder: true,
       demuxMs: 40,
       probeMs: 15,
-      decodeMs: 100,
+      mainDecodeMs: 100,
+      cameraDecodeMs: 20,
+      backgroundSeekMs: 10,
       compositionMs: 80,
-      videoFrameMs: 20,
-      encodeWaitMs: 30,
-      encodeCallMs: 50,
-      ipcWriteMs: 25,
-      muxMs: 12,
-      audioMs: 8,
+      videoFrameCreateMs: 20,
+      encodeQueueWaitMs: 30,
+      encodeSubmitMs: 50,
+      encodedChunkFlushMs: 15,
+      ipcBackpressureMs: 10,
+      encoderFlushMs: 5,
+      mp4FinalizeMs: 12,
+      audioPrepareMs: 3,
+      audioMuxMs: 5,
+      finalFileWriteMs: 8,
     }),
     600,
     1000,
@@ -243,18 +249,22 @@ test('diagnostics report includes required fields', () => {
   assert.equal(d.effectiveFps, 600);
   assert.equal(d.targetFps, 60);
   assert.equal(d.realtimeFactor, 10);
+  assert.equal(d.decodeMs, 130);
   assert.ok(isFastEngine(d.engine));
   assert.ok(d.timingSummary.includes('ms'));
+  assert.ok(d.bottleneckRanking.length > 0);
+  assert.equal(d.bottleneckRanking[0].key, 'mainDecodeMs');
   const report = formatDiagnosticsReport(d);
+  assert.match(report, /ARC MOTION EXPORT REPORT/);
   assert.match(report, /Total export time:/);
   assert.match(report, /Export mode: quality/);
   assert.match(report, /Actual export engine: FAST_WEBCODECS/);
   assert.match(report, /Realtime factor:/);
   assert.match(report, /Stage breakdown/);
-  assert.match(report, /Decode/);
-  assert.match(report, /Composite/);
-  assert.match(report, /Encode wait/);
-  assert.match(report, /IPC\/chunk write/);
+  assert.match(report, /mainDecodeMs/);
+  assert.match(report, /videoFrameCreateMs/);
+  assert.match(report, /encodeQueueWaitMs/);
+  assert.match(report, /Bottleneck ranking/);
   assert.match(report, /Still tied to 16× playback: false/);
   assert.match(report, /FAST PATH/);
 });
@@ -264,18 +274,48 @@ test('formatTimingSummary lists top stages', async () => {
   const d = finalizeDiagnostics(
     emptyDiagnostics({
       engine: 'FAST_WEBCODECS',
-      decodeMs: 400,
+      mainDecodeMs: 400,
       compositionMs: 200,
-      encodeCallMs: 100,
-      muxMs: 50,
+      encodeSubmitMs: 100,
+      mp4FinalizeMs: 50,
     }),
     100,
     1000,
     60
   );
   const stages = stageBreakdown(d);
-  assert.ok(stages.some((s) => s.key === 'decodeMs' && s.pct === 40));
-  assert.match(formatTimingSummary(d), /Decode 400ms/);
+  assert.ok(stages.some((s) => s.key === 'mainDecodeMs' && s.pct === 40));
+  assert.match(formatTimingSummary(d), /mainDecodeMs 400ms/);
+});
+
+test('deviceFingerprint is stable string', async () => {
+  const { deviceFingerprint, paintStressFrame } = await import('../src/js/engine/deviceprofile.js');
+  const fp = deviceFingerprint({
+    navigator: { platform: 'Win32', userAgent: 'test', hardwareConcurrency: 8 },
+  });
+  assert.ok(fp.includes('Win32'));
+  // paintStressFrame should not throw on a mock ctx
+  const calls = [];
+  const ctx = {
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 0,
+    font: '',
+    fillRect: (...a) => calls.push(['fillRect', a]),
+    fillText: (...a) => calls.push(['fillText', a]),
+    beginPath: () => {},
+    arc: () => {},
+    fill: () => {},
+    stroke: () => {},
+    save: () => {},
+    restore: () => {},
+    translate: () => {},
+    scale: () => {},
+    moveTo: () => {},
+    lineTo: () => {},
+  };
+  paintStressFrame(ctx, 320, 180, 3, 12);
+  assert.ok(calls.some((c) => c[0] === 'fillText'));
 });
 
 test('export timing: 60fps×5s yields 300 monotonic PTS', async () => {
