@@ -19,6 +19,6 @@ module.exports = {
   get apiUrl() {
     return resolveApiUrl();
   },
-  purchaseUrl: process.env.MOTIONLITE_PURCHASE_URL || "https://t.me/motionlite",
-  supportTelegram: process.env.MOTIONLITE_TELEGRAM || "https://t.me/motionlite",
+  purchaseUrl: process.env.MOTIONLITE_PURCHASE_URL || "https://t.me/akbariouz",
+  supportTelegram: process.env.MOTIONLITE_TELEGRAM || "https://t.me/akbariouz",
 };

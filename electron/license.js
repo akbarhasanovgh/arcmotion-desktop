@@ -276,6 +276,19 @@ function isLicensedSync() {
   return !!loadStored();
 }
 
+/**
+ * Packaged Setup/Portable builds must never honor `--skip-license`.
+ * Unpackaged/dev can skip when the flag is present.
+ */
+function resolveSkipLicense(wantSkip, isPackaged) {
+  return Boolean(wantSkip) && !Boolean(isPackaged);
+}
+
+/** Gate used by IPC handlers: skip flag (dev only) or an active license. */
+function canUseApp(skipLicense, licenseActive) {
+  return Boolean(skipLicense) || Boolean(licenseActive);
+}
+
 module.exports = {
   setUserDataPath,
   machineName,
@@ -294,4 +307,6 @@ module.exports = {
   isLicensedSync,
   loadStored,
   clearStored,
+  resolveSkipLicense,
+  canUseApp,
 };

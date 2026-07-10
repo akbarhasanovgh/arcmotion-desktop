@@ -283,3 +283,32 @@ test('activate clears cache when server reports disabled', async () => {
     license.clearStored();
   }
 });
+
+test('resolveSkipLicense ignores --skip-license when packaged', () => {
+  assert.equal(license.resolveSkipLicense(true, true), false);
+  assert.equal(license.resolveSkipLicense(true, false), true);
+  assert.equal(license.resolveSkipLicense(false, false), false);
+  assert.equal(license.resolveSkipLicense(false, true), false);
+});
+
+test('canUseApp requires license unless skip is allowed', () => {
+  assert.equal(license.canUseApp(true, false), true);
+  assert.equal(license.canUseApp(false, true), true);
+  assert.equal(license.canUseApp(false, false), false);
+  assert.equal(license.canUseApp(true, true), true);
+});
+
+test('bootstrap skip flag returns skipped without touching cache', async () => {
+  license.clearStored();
+  const result = await license.bootstrap({ skip: true });
+  assert.equal(result.ok, true);
+  assert.equal(result.skipped, true);
+  assert.equal(license.loadStored(), null);
+});
+
+test('license-config defaults to akbariouz Telegram', async () => {
+  const cfg = await import(pathToFileURL(path.join(root, 'electron/license-config.js')).href);
+  const config = cfg.default || cfg;
+  assert.equal(config.purchaseUrl, 'https://t.me/akbariouz');
+  assert.equal(config.supportTelegram, 'https://t.me/akbariouz');
+});

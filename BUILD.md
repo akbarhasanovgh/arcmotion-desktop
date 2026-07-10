@@ -12,9 +12,9 @@
 | `npm run dist` | Full Windows build → NSIS installer + portable exe under `dist/`. |
 
 ## Output artifacts (`npm run dist`)
-- `dist/ArcMotion-Setup-1.0.2.exe` — NSIS installer: per-user (no admin needed),
+- `dist/ArcMotion-Setup-1.0.4.exe` — NSIS installer: per-user (no admin needed),
   lets the user change the install directory, creates desktop + start-menu shortcuts.
-- `dist/ArcMotion-Portable-1.0.2.exe` — single-file portable build, no install.
+- `dist/ArcMotion-Portable-1.0.4.exe` — single-file portable build, no install.
 
 Share either file directly. The ffmpeg encoder is bundled (unpacked from the asar
 archive automatically via `asarUnpack`), so MP4/WebM export works out of the box on

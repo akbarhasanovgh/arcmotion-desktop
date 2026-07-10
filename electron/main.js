@@ -21,7 +21,7 @@ const {
 // Packaged builds (Setup/Portable) can NEVER skip — even if the flag is present.
 const CLASSIC_MODE = process.argv.includes('--editor');
 const WANT_SKIP_LICENSE = process.argv.includes('--skip-license');
-const SKIP_LICENSE = WANT_SKIP_LICENSE && !app.isPackaged;
+const SKIP_LICENSE = license.resolveSkipLicense(WANT_SKIP_LICENSE, app.isPackaged);
 if (WANT_SKIP_LICENSE && app.isPackaged) {
   console.warn('[license] Ignoring --skip-license in packaged build.');
 }
@@ -209,7 +209,7 @@ function openMainWindows() {
 }
 
 function canUseApp() {
-  return SKIP_LICENSE || licenseActive;
+  return license.canUseApp(SKIP_LICENSE, licenseActive);
 }
 
 function requireLicensed() {
