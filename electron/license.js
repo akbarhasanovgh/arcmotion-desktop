@@ -160,7 +160,9 @@ async function evaluateStored(stored) {
         revoked: true,
       };
     }
-    // Server responded but license is not valid — no offline grace.
+    // Server responded but license is not valid — no offline grace, keep cache
+    // only when the failure is ambiguous (e.g. gateway HTML) so a brief outage
+    // does not force re-entry. Explicit revoke codes already cleared above.
     return {
       ok: false,
       reason: online.code || 'validation_failed',
@@ -228,7 +230,11 @@ async function activate(licenseKey) {
         error: 'The license server returned an unexpected response. Try again in a few minutes.',
       };
     }
-    return { ok: false, error: friendlyError(data && data.code, data && data.message) };
+    const code = data.code || 'activation_failed';
+    if (isRevokedCode(code)) {
+      clearStored();
+    }
+    return { ok: false, error: friendlyError(code, data.message), code };
   }
 
   const stored = {

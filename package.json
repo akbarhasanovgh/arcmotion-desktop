@@ -1,6 +1,6 @@
 {
   "name": "arcmotion",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "ArcMotion - a modern screen recorder + editor for Windows with backgrounds, smooth cursor and auto-zoom.",
   "main": "electron/main.js",
   "scripts": {

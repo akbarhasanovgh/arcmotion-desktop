@@ -17,9 +17,14 @@ const {
 // Default launch: floating recorder toolbar (Phase 4). The full editor window
 // opens only after a recording is handed off. `--editor` restores the classic
 // single-window flow (home/source-picker) for debugging.
-// `--skip-license` bypasses activation (local development only).
+// `--skip-license` bypasses activation for local development ONLY.
+// Packaged builds (Setup/Portable) can NEVER skip — even if the flag is present.
 const CLASSIC_MODE = process.argv.includes('--editor');
-const SKIP_LICENSE = process.argv.includes('--skip-license');
+const WANT_SKIP_LICENSE = process.argv.includes('--skip-license');
+const SKIP_LICENSE = WANT_SKIP_LICENSE && !app.isPackaged;
+if (WANT_SKIP_LICENSE && app.isPackaged) {
+  console.warn('[license] Ignoring --skip-license in packaged build.');
+}
 
 let editorWin = null;
 let toolbarWin = null;
@@ -334,6 +339,11 @@ app.whenReady().then(() => {
   // Recording is never blocked when exclusion is unverified.
   session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
     try {
+      if (!canUseApp()) {
+        try { callback(null); } catch (_) { /* already settled */ }
+        createLicenseWindow();
+        return;
+      }
       const sources = await desktopCapturer.getSources({
         types: ['screen', 'window'],
         thumbnailSize: { width: 0, height: 0 },
@@ -649,6 +659,7 @@ ipcMain.handle('capture:arm', (_evt, { sourceId } = {}) => {
 });
 
 ipcMain.handle('capture:set-active', (_evt, { active } = {}) => {
+  if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   captureActive = !!active;
   if (!captureActive) {
     // End-of-take: surface a compact main-process tally when failures were seen.
@@ -665,11 +676,16 @@ ipcMain.handle('capture:set-active', (_evt, { active } = {}) => {
   return { ok: true, active: captureActive };
 });
 
-ipcMain.handle('capture:get-health', () => ({
-  active: captureActive,
-  mfReserveFailures: mfReserveFailureCount,
-  mfReserveLastAt: mfReserveFailureLastAt,
-}));
+ipcMain.handle('capture:get-health', () => {
+  if (!requireLicensed()) {
+    return { active: false, mfReserveFailures: 0, mfReserveLastAt: null, reason: 'not_licensed' };
+  }
+  return {
+    active: captureActive,
+    mfReserveFailures: mfReserveFailureCount,
+    mfReserveLastAt: mfReserveFailureLastAt,
+  };
+});
 
 // --- IPC: list capturable sources -------------------------------------------
 ipcMain.handle('sources:list', async (_evt, opts = {}) => {
@@ -748,6 +764,7 @@ ipcMain.handle('recording:start', async (_evt, { displayId, recordingStartTime }
 });
 
 ipcMain.handle('recording:stop', () => {
+  if (!requireLicensed()) return null;
   if (!requireLicensed()) return null;
   stopCursorTracking();
   return {
@@ -893,6 +910,7 @@ ipcMain.handle('recording:handoff', (_evt, { video, webcam, meta } = {}) => {
 // Editor pulls the temp file(s) back as a Buffer (arrives in the renderer as a
 // Uint8Array, which goes straight into a Blob).
 ipcMain.handle('project:load-temp', (_evt, { which } = {}) => {
+  if (!requireLicensed()) return null;
   if (!pendingProject) return null;
   const p = which === 'webcam' ? pendingProject.webcamPath : pendingProject.videoPath;
   if (!p || !fs.existsSync(p)) return null;
@@ -1059,6 +1077,7 @@ ipcMain.on('countdown:done', () => settleCountdown());
 
 // --- IPC: minimal project save/open (.motionlite JSON + webm alongside) --------
 ipcMain.handle('project:save', async (evt, { json, videoData, webcamData, defaultName } = {}) => {
+  if (!requireLicensed()) return { saved: false, reason: 'not_licensed' };
   const parent = BrowserWindow.fromWebContents(evt.sender);
   const { canceled, filePath } = await dialog.showSaveDialog(parent || undefined, {
     defaultPath: (defaultName || 'ArcMotion-project') + '.motionlite',
@@ -1134,6 +1153,7 @@ ipcMain.handle('project:open', async (evt) => {
 
 // --- IPC: save a rendered blob to disk --------------------------------------
 ipcMain.handle('file:save', async (evt, { data, defaultName, filters }) => {
+  if (!requireLicensed()) return { saved: false, reason: 'not_licensed' };
   const parent = BrowserWindow.fromWebContents(evt.sender);
   const { canceled, filePath } = await dialog.showSaveDialog(parent || undefined, {
     defaultPath: defaultName || 'ArcMotion-export.webm',
@@ -1169,6 +1189,7 @@ function resolveFfmpeg() {
 }
 
 ipcMain.handle('ffmpeg:check', () => {
+  if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   const { path: p, reason } = resolveFfmpeg();
   return { ok: !!p, path: p, reason };
 });
@@ -1257,11 +1278,13 @@ function writeExportCacheManifest(manifest) {
 }
 
 ipcMain.handle('export:cache-list', () => {
+  if (!requireLicensed()) return { ok: false, reason: 'not_licensed', hashes: {} };
   const m = readExportCacheManifest();
   return { ok: true, hashes: m.hashes || {} };
 });
 
 ipcMain.handle('export:cache-get', (_evt, { hash } = {}) => {
+  if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   if (!hash || typeof hash !== 'string') return { ok: false, reason: 'missing hash' };
   const m = readExportCacheManifest();
   const meta = m.hashes && m.hashes[hash];
@@ -1281,6 +1304,7 @@ ipcMain.handle('export:cache-get', (_evt, { hash } = {}) => {
 });
 
 ipcMain.handle('export:cache-put', (_evt, { hash, data, meta } = {}) => {
+  if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   if (!hash || typeof hash !== 'string') return { ok: false, reason: 'missing hash' };
   if (!data || data.byteLength === 0) return { ok: false, reason: 'empty data' };
   const file = `${hash}.h264`;
@@ -1305,6 +1329,7 @@ ipcMain.handle('export:cache-put', (_evt, { hash, data, meta } = {}) => {
 });
 
 ipcMain.handle('export:cache-invalidate', (_evt, { keepHashes } = {}) => {
+  if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   const m = readExportCacheManifest();
   const keep = new Set(Array.isArray(keepHashes) ? keepHashes : []);
   const next = { hashes: {} };
@@ -1381,6 +1406,7 @@ function cleanupFrameJob(job) {
 
 // Native Save As — called BEFORE export starts so the user picks the path first.
 ipcMain.handle('export:pick-save-path', async (evt, { defaultName, filters } = {}) => {
+  if (!requireLicensed()) return { canceled: true, reason: 'not_licensed' };
   const parent = BrowserWindow.fromWebContents(evt.sender);
   const { canceled, filePath } = await dialog.showSaveDialog(parent || undefined, {
     defaultPath: defaultName || 'ArcMotion-export.mp4',
@@ -1563,6 +1589,7 @@ ipcMain.handle('export:begin-encoded', (_evt, { width, height, fps, quality, des
 });
 
 ipcMain.handle('export:write-encoded', async (_evt, { id, chunks, description } = {}) => {
+  if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   const job = frameJobs.get(id);
   if (!job || job.mode !== 'encoded') return { ok: false, reason: 'no such encoded export job' };
   if (!Array.isArray(chunks) || chunks.length === 0) {
@@ -1610,6 +1637,7 @@ ipcMain.handle('export:write-encoded', async (_evt, { id, chunks, description } 
 });
 
 ipcMain.handle('export:end-encoded', async (_evt, { id, expectedFrames } = {}) => {
+  if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   const job = frameJobs.get(id);
   if (!job || job.mode !== 'encoded') return { ok: false, reason: 'no such encoded export job' };
 
@@ -1759,6 +1787,7 @@ async function writeFrameBuf(job, data) {
 }
 
 ipcMain.handle('export:write-frame', async (_evt, { id, data } = {}) => {
+  if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   const job = frameJobs.get(id);
   if (!job) return { ok: false, reason: 'no such export job' };
   return writeFrameBuf(job, data);
@@ -1767,6 +1796,7 @@ ipcMain.handle('export:write-frame', async (_evt, { id, data } = {}) => {
 // Batched frame write — one IPC round-trip for N frames (same bytes/order as
 // N× write-frame). Coalesces into a single stdin write when possible.
 ipcMain.handle('export:write-frames', async (_evt, { id, frames } = {}) => {
+  if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   const job = frameJobs.get(id);
   if (!job) return { ok: false, reason: 'no such export job' };
   if (!Array.isArray(frames) || frames.length === 0) {
@@ -1795,6 +1825,7 @@ ipcMain.handle('export:write-frames', async (_evt, { id, frames } = {}) => {
 });
 
 ipcMain.handle('export:end-frames', async (_evt, { id } = {}) => {
+  if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   const job = frameJobs.get(id);
   if (!job) return { ok: false, reason: 'no such export job' };
   try { job.proc.stdin.end(); } catch (_) {}
@@ -1812,6 +1843,7 @@ ipcMain.handle('export:end-frames', async (_evt, { id } = {}) => {
 // Extract+encode audio in parallel with the video frame pipe (same codecs/
 // bitrates as mux-audio). When ready, mux-audio only needs `-c copy`.
 ipcMain.handle('export:prepare-audio', async (_evt, { id, data, inMs, outMs, format } = {}) => {
+  if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   const job = frameJobs.get(id);
   if (!job) return { ok: false, reason: 'no such export job' };
   const { path: ffmpegPath, reason } = resolveFfmpeg();
@@ -1880,6 +1912,7 @@ ipcMain.handle('export:prepare-audio', async (_evt, { id, data, inMs, outMs, for
 // writes the version WITH audio.
 // If export:prepare-audio already produced job.audioPath, mux is copy-only.
 ipcMain.handle('export:mux-audio', async (_evt, { id, data, inMs, outMs, format } = {}) => {
+  if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   const job = frameJobs.get(id);
   if (!job || !fs.existsSync(job.outPath)) return { ok: false, reason: 'no encoded video to mux' };
   const { path: ffmpegPath, reason } = resolveFfmpeg();
@@ -1966,6 +1999,7 @@ ipcMain.handle('export:mux-audio', async (_evt, { id, data, inMs, outMs, format 
 });
 
 ipcMain.handle('export:save-result', async (evt, { id, defaultName } = {}) => {
+  if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   const job = frameJobs.get(id);
   if (!job || !job.outPath || !fs.existsSync(job.outPath)) {
     return { ok: false, reason: 'no encoded file to save' };

@@ -222,3 +222,64 @@ test('revalidate reports not_activated when cache is empty', async () => {
   assert.equal(result.reason, 'not_activated');
   assert.equal(result.revoked, true);
 });
+
+test('bootstrap rejects not_activated (revoked machine) and clears cache', async () => {
+  license.clearStored();
+  const stored = {
+    licenseKey: 'ML-REVOKED-MACHINE',
+    machineId: license.machineId(),
+    machineName: 'test-machine',
+    lastOnlineCheck: Date.now() - 60_000,
+  };
+  fs.writeFileSync(path.join(tmpDir, 'license.json'), JSON.stringify(stored), 'utf8');
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 403,
+    async json() {
+      return { ok: false, code: 'not_activated', message: 'not activated' };
+    },
+  });
+  try {
+    const result = await license.bootstrap();
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'not_activated');
+    assert.equal(result.revoked, true);
+    assert.equal(license.loadStored(), null);
+  } finally {
+    globalThis.fetch = originalFetch;
+    license.clearStored();
+  }
+});
+
+test('activate clears cache when server reports disabled', async () => {
+  license.clearStored();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 403,
+    async json() {
+      return { ok: false, code: 'disabled', message: 'disabled' };
+    },
+  });
+  try {
+    // Seed a stale cache first
+    fs.writeFileSync(
+      path.join(tmpDir, 'license.json'),
+      JSON.stringify({
+        licenseKey: 'ML-OLD',
+        machineId: license.machineId(),
+        lastOnlineCheck: Date.now(),
+      }),
+      'utf8',
+    );
+    const result = await license.activate('ml-disabled-key');
+    assert.equal(result.ok, false);
+    assert.match(result.error, /disabled/i);
+    assert.equal(license.loadStored(), null);
+  } finally {
+    globalThis.fetch = originalFetch;
+    license.clearStored();
+  }
+});
