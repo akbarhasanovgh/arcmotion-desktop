@@ -6,7 +6,7 @@ function resolveApiUrl() {
     // eslint-disable-next-line global-require
     const { app } = require("electron");
     if (app.isPackaged) {
-      return "https://motion-lite-site.lovable.app/api";
+      return "https://arcmotion.space/api";
     }
   } catch (_) {
     /* not in electron yet */
