@@ -6,8 +6,9 @@
 //   3) FALLBACK_RGBA_FFMPEG — getImageData + raw RGBA IPC (LOUD diagnostics only)
 //
 // Export modes (UI):
-//   • High quality (default) — DeviceExportProfile: HW H.264 if visual stress passes,
-//     else software. Never silent HW.
+//   • High quality (default) — software H.264 first (zero zoom glitches). HW only
+//     if a prior DeviceExportProfile cache marked highAllowsHardware (never runs
+//     multi-minute stress at export start).
 //   • Fast — prefer hardware encode when available (warning: rare zoom artifacts)
 // Both keep the in-process AVCC muxer (never ffmpeg elementary remux / -f h264).
 //
@@ -53,7 +54,10 @@ import {
   logExportDiagnostics,
   formatTimingSummary,
 } from './engine/exportdiag.js';
-import { getOrBuildDeviceExportProfile } from './engine/deviceprofile.js';
+import {
+  getOrBuildDeviceExportProfile,
+  scheduleBackgroundHardwareQualification,
+} from './engine/deviceprofile.js';
 import { notifyEditorBusy, scheduleIdlePrep } from './engine/exportidle.js';
 
 export { baseDims, resolveDims, exportBitrate };
@@ -294,7 +298,7 @@ const VP9_CODEC_CANDIDATES = [
  * Probe VideoEncoder until a supported config is found.
  * Ladder (never skip to RGBA while any of these work):
  *   Fast mode: H.264 hardware → software → VP9
- *   High mode: if DeviceExportProfile.highAllowsHardware → HW first; else SW first
+ *   High mode: SW first (zero glitches); HW first only if cached highAllowsHardware
  * Both keep AVCC when possible for the in-process MP4 muxer.
  *
  * @param {number} width
@@ -698,10 +702,11 @@ async function runHybridExport(project, toast, o, destPath) {
     const deviceTier = detectDeviceCapability();
     diag.deviceTier = deviceTier;
 
-    // Step 4 — DeviceExportProfile: qualify HW for High (cached by GPU/driver).
+    // Step 4 — DeviceExportProfile: cached only (never block on encode stress).
+    // Missing/failed cache → High software immediately. Background probe may run
+    // after export with a ≤2s timeout; it does not gate this export.
     let deviceProfile = null;
     if (!isFastMode) {
-      setStatus('Qualifying hardware encoder for High…', 0.01);
       const tProf0 = performance.now();
       try {
         deviceProfile = await getOrBuildDeviceExportProfile();
@@ -1370,6 +1375,9 @@ async function runHybridExport(project, toast, o, destPath) {
       project.hasExported = true;
       setStatus('Done', 1);
       toast(`Saved MP4 to ${saved.filePath}`, 'success');
+      // Non-blocking: ≤2s fast HW probe for next session metadata (does not
+      // enable High+HW — High stays software unless a prior validated cache).
+      try { scheduleBackgroundHardwareQualification(); } catch (_) { /* ignore */ }
     } else if (saved && saved.canceled) {
       toast('Export cancelled at the save dialog.', 'info');
     } else {

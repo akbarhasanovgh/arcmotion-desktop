@@ -318,6 +318,74 @@ test('deviceFingerprint is stable string', async () => {
   assert.ok(calls.some((c) => c[0] === 'fillText'));
 });
 
+test('getOrBuildDeviceExportProfile never blocks — software default without cache', async () => {
+  const store = {};
+  const env = {
+    navigator: { platform: 'Win32', userAgent: 'test-agent', hardwareConcurrency: 4 },
+    localStorage: {
+      getItem: (k) => (k in store ? store[k] : null),
+      setItem: (k, v) => { store[k] = String(v); },
+    },
+  };
+  const {
+    getOrBuildDeviceExportProfile,
+    getCachedDeviceExportProfile,
+    QUALIFY_TIMEOUT_MS,
+  } = await import('../src/js/engine/deviceprofile.js');
+  assert.equal(QUALIFY_TIMEOUT_MS, 2000);
+  const t0 = Date.now();
+  const profile = await getOrBuildDeviceExportProfile({ env });
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 500, `export profile must be instant, took ${elapsed}ms`);
+  assert.equal(profile.highAllowsHardware, false);
+  assert.match(profile.reason || '', /software/i);
+  // Second call hits cache
+  const cached = getCachedDeviceExportProfile({ env });
+  assert.ok(cached);
+  assert.equal(cached.highAllowsHardware, false);
+  assert.equal(cached.fromCache, true);
+});
+
+test('legacy v1 highAllowsHardware=true cache is honored', async () => {
+  const store = {};
+  const env = {
+    navigator: { platform: 'Win32', userAgent: 'legacy-ua', hardwareConcurrency: 8 },
+    localStorage: {
+      getItem: (k) => (k in store ? store[k] : null),
+      setItem: (k, v) => { store[k] = String(v); },
+    },
+  };
+  const { deviceFingerprint, getCachedDeviceExportProfile } =
+    await import('../src/js/engine/deviceprofile.js');
+  const fp = deviceFingerprint(env);
+  store['arcmotion.deviceExportProfile.v1'] = JSON.stringify({
+    [fp]: {
+      version: 1,
+      highAllowsHardware: true,
+      reason: 'legacy stress pass',
+    },
+  });
+  const hit = getCachedDeviceExportProfile({ env });
+  assert.ok(hit);
+  assert.equal(hit.highAllowsHardware, true);
+  assert.equal(hit.fromCache, true);
+});
+
+test('qualifyHardwareEncoder times out instead of hanging', async () => {
+  const { qualifyHardwareEncoder, QUALIFY_TIMEOUT_MS } =
+    await import('../src/js/engine/deviceprofile.js');
+  // No VideoEncoder in node — should fail fast with software fallback, not hang.
+  const t0 = Date.now();
+  const result = await qualifyHardwareEncoder({
+    timeoutMs: 100,
+    env: { document: null, navigator: {} },
+  });
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < QUALIFY_TIMEOUT_MS + 500, `took ${elapsed}ms`);
+  assert.equal(result.highAllowsHardware, false);
+  assert.ok(result.reason);
+});
+
 test('export timing: 60fps×5s yields 300 monotonic PTS', async () => {
   const { frameCountFor, frameTimestampUs, assertTimestampsMonotonic } =
     await import('../src/js/engine/exportmath.js');
