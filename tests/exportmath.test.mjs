@@ -79,14 +79,14 @@ test('exportBitrate clamps into [MIN, MAX]', () => {
   assert.ok(mid > MIN_BITRATE && mid < MAX_BITRATE);
 });
 
-test('exportGopFrames is ~1s of frames (2s in fast mode)', () => {
+test('exportGopFrames is ~1s of frames (1.5s in fast mode)', () => {
   assert.equal(EXPORT_GOP_SECONDS, 1);
   assert.equal(exportGopFrames(60), 60);
   assert.equal(exportGopFrames(30), 30);
   assert.equal(exportGopFrames(NaN), 30);
   assert.equal(exportGopFrames(undefined), 30);
   assert.equal(exportGopFrames(60, 'quality'), 60);
-  assert.equal(exportGopFrames(60, 'fast'), 120);
+  assert.equal(exportGopFrames(60, 'fast'), 90);
 });
 
 test('exportBitrate: fast mode is slightly below high but above starvation', () => {
@@ -94,7 +94,17 @@ test('exportBitrate: fast mode is slightly below high but above starvation', () 
   const fast = exportBitrate(1920, 1080, 60, 'high', { mode: 'fast' });
   assert.ok(fast < hi);
   assert.ok(fast >= MIN_BITRATE);
-  assert.ok(fast / hi > 0.8);
+  assert.ok(fast / hi > 0.9);
+});
+
+test('exportPipelineLimits scales with device tier', async () => {
+  const { exportPipelineLimits } = await import('../src/js/engine/exportmath.js');
+  const fastHi = exportPipelineLimits('fast', 'high');
+  const qualityLo = exportPipelineLimits('quality', 'low');
+  assert.ok(fastHi.encodeQueueLimit >= 72);
+  assert.ok(fastHi.maxPendingWrites >= 8);
+  assert.ok(qualityLo.encodeQueueLimit >= 32);
+  assert.ok(qualityLo.encodeQueueLimit < fastHi.encodeQueueLimit);
 });
 
 test('exportBitrate: higher quality → higher bitrate (incl. 8K)', () => {

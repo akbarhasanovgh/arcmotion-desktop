@@ -225,10 +225,16 @@ test('diagnostics report includes required fields', () => {
       webCodecsActive: true,
       hardwareDecoder: true,
       hardwareEncoder: true,
-      decodeMs: 10,
-      compositionMs: 20,
-      encodeMs: 30,
-      muxMs: 5,
+      demuxMs: 40,
+      probeMs: 15,
+      decodeMs: 100,
+      compositionMs: 80,
+      videoFrameMs: 20,
+      encodeWaitMs: 30,
+      encodeCallMs: 50,
+      ipcWriteMs: 25,
+      muxMs: 12,
+      audioMs: 8,
     }),
     600,
     1000,
@@ -238,13 +244,38 @@ test('diagnostics report includes required fields', () => {
   assert.equal(d.targetFps, 60);
   assert.equal(d.realtimeFactor, 10);
   assert.ok(isFastEngine(d.engine));
+  assert.ok(d.timingSummary.includes('ms'));
   const report = formatDiagnosticsReport(d);
   assert.match(report, /Total export time:/);
   assert.match(report, /Export mode: quality/);
   assert.match(report, /Actual export engine: FAST_WEBCODECS/);
   assert.match(report, /Realtime factor:/);
+  assert.match(report, /Stage breakdown/);
+  assert.match(report, /Decode/);
+  assert.match(report, /Composite/);
+  assert.match(report, /Encode wait/);
+  assert.match(report, /IPC\/chunk write/);
   assert.match(report, /Still tied to 16× playback: false/);
   assert.match(report, /FAST PATH/);
+});
+
+test('formatTimingSummary lists top stages', async () => {
+  const { formatTimingSummary, stageBreakdown } = await import('../src/js/engine/exportdiag.js');
+  const d = finalizeDiagnostics(
+    emptyDiagnostics({
+      engine: 'FAST_WEBCODECS',
+      decodeMs: 400,
+      compositionMs: 200,
+      encodeCallMs: 100,
+      muxMs: 50,
+    }),
+    100,
+    1000,
+    60
+  );
+  const stages = stageBreakdown(d);
+  assert.ok(stages.some((s) => s.key === 'decodeMs' && s.pct === 40));
+  assert.match(formatTimingSummary(d), /Decode 400ms/);
 });
 
 test('export timing: 60fps×5s yields 300 monotonic PTS', async () => {

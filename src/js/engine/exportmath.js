@@ -17,15 +17,41 @@ export const CAMERA_BITRATE_MULT = 1.15;
 export const ZOOM_BITRATE_MULT = 1.10;
 /**
  * Fast export mode bitrate scale vs High-quality path.
- * Still well above starvation (keeps MIN_BITRATE floor) — only a mild cut.
+ * Near-parity with High — HW encode still needs headroom for zoom/UI motion;
+ * the old 0.88 cut invited macroblocks under camera pan.
  */
-export const FAST_BITRATE_SCALE = 0.88;
+export const FAST_BITRATE_SCALE = 0.95;
 
 /** Keyframe interval (seconds) for offline export — short enough to limit
  *  P-frame drift during continuous zoom/cursor-follow motion. */
 export const EXPORT_GOP_SECONDS = 1;
-/** Fast mode may stretch GOP slightly (still ≤2s) for encode throughput. */
-export const FAST_EXPORT_GOP_SECONDS = 2;
+/**
+ * Fast mode GOP: 1.5s — shorter than the old 2s so zoom/UI motion gets more
+ * IDRs without the High-mode 1s tax on every clip.
+ */
+export const FAST_EXPORT_GOP_SECONDS = 1.5;
+
+/**
+ * Encode-queue / IPC batch sizing from device tier + export mode.
+ * Larger queues keep decode/composite overlapping encode (avoid starvation
+ * on tiny limits) without unbounded memory growth.
+ * @param {'fast'|'quality'} mode
+ * @param {'high'|'medium'|'low'} [tier]
+ */
+export function exportPipelineLimits(mode, tier) {
+  const isFast = mode === 'fast';
+  const t = tier === 'high' || tier === 'medium' || tier === 'low' ? tier : 'medium';
+  if (isFast) {
+    if (t === 'high') return { encodeQueueLimit: 96, encodedBatch: 64, maxPendingWrites: 10 };
+    if (t === 'low') return { encodeQueueLimit: 48, encodedBatch: 32, maxPendingWrites: 6 };
+    return { encodeQueueLimit: 72, encodedBatch: 48, maxPendingWrites: 8 };
+  }
+  // High quality (often SW): still need deep queues so OpenH264 doesn't stall
+  // the composite loop — starvation → dropped cadence / hitchy motion.
+  if (t === 'high') return { encodeQueueLimit: 64, encodedBatch: 48, maxPendingWrites: 8 };
+  if (t === 'low') return { encodeQueueLimit: 40, encodedBatch: 24, maxPendingWrites: 5 };
+  return { encodeQueueLimit: 48, encodedBatch: 32, maxPendingWrites: 6 };
+}
 
 /** @typedef {'fast'|'quality'} ExportMode */
 

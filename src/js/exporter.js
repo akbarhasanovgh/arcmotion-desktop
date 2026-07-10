@@ -35,6 +35,8 @@ import {
   avcCodecCandidates,
   clampBitrateToAvcLevel,
   exportGopFrames,
+  detectDeviceCapability,
+  exportPipelineLimits,
 } from './engine/exportmath.js';
 import {
   SequentialSourceDecoder,
@@ -46,6 +48,7 @@ import {
   emptyDiagnostics,
   finalizeDiagnostics,
   logExportDiagnostics,
+  formatTimingSummary,
 } from './engine/exportdiag.js';
 import { notifyEditorBusy, scheduleIdlePrep } from './engine/exportidle.js';
 
@@ -566,7 +569,13 @@ async function runHybridExport(project, toast, o, destPath) {
       zoom: !!s.zoomEnabled,
       mode: exportMode,
     };
+    const deviceTier = detectDeviceCapability();
+    const pipeLimits = exportPipelineLimits(exportMode, deviceTier);
+    diag.deviceTier = deviceTier;
+
+    const tProbe0 = performance.now();
     const encoderProbe = await probeWebCodecsEncoder(outW, outH, o.fps, o.quality, bitrateOpts);
+    diag.probeMs += performance.now() - tProbe0;
     const useWebCodecsEncode = !!(encoderProbe && encoderProbe.ok);
     if (useWebCodecsEncode) {
       outW = encoderProbe.width || outW;
@@ -580,7 +589,9 @@ async function runHybridExport(project, toast, o, destPath) {
 
     // Try sequential demux+VideoDecoder first.
     setStatus('Demuxing source for sequential decode…', 0.02);
+    const tDemux0 = performance.now();
     let demux = await demuxProjectSource(project);
+    diag.demuxMs += performance.now() - tDemux0;
     if (demux.ok && useWebCodecsEncode) {
       mainDecoder = await SequentialSourceDecoder.create(demux.packets, demux.meta, decodeOpts);
     }
@@ -649,7 +660,9 @@ async function runHybridExport(project, toast, o, destPath) {
     }
 
     if (project.webcam && project.webcam.blob && mainDecoder) {
+      const tCamDemux0 = performance.now();
       const camDemux = await demuxBlobSource(project.webcam.blob);
+      diag.demuxMs += performance.now() - tCamDemux0;
       if (camDemux) {
         camDecoder = await SequentialSourceDecoder.create(camDemux.packets, camDemux.meta, decodeOpts);
       }
@@ -665,9 +678,14 @@ async function runHybridExport(project, toast, o, destPath) {
     /** Monotonic encode timestamp (µs) for frame index n — exact CFR, no drift. */
     const frameTimestampUs = (n) => ptsUs(n, o.fps);
     const gopFrames = exportGopFrames(o.fps, exportMode);
-    // Larger encode queue = better pipeline overlap (decode/composite while encoding).
-    // Fast (HW) can push deeper; High (SW) still needs headroom but not tiny.
-    const encodeQueueLimit = isFastMode ? 48 : 32;
+    // Device-aware queues: keep decode/composite overlapping encode (no tiny stalls).
+    const encodeQueueLimit = pipeLimits.encodeQueueLimit;
+    const ENCODED_BATCH = pipeLimits.encodedBatch;
+    const MAX_PENDING_WRITES = pipeLimits.maxPendingWrites;
+    console.log(
+      `Export pipeline limits [${exportMode}/${deviceTier}]: `
+      + `queue=${encodeQueueLimit} batch=${ENCODED_BATCH} pendingWrites=${MAX_PENDING_WRITES}`
+    );
 
     // Segment-cache assembly DISABLED for final export (flush+concat was one
     // stutter source). Remaining ~1s hitch was ffmpeg annex-B remux at HW IDRs
@@ -750,9 +768,6 @@ async function runHybridExport(project, toast, o, destPath) {
 
     let encodeError = null;
     const encodedBatch = [];
-    // Larger batches = fewer IPC round-trips (was a major stall when awaited).
-    const ENCODED_BATCH = isFastMode ? 48 : 32;
-    const MAX_PENDING_WRITES = 4;
     let encodedWriteChain = Promise.resolve();
     let pendingWriteCount = 0;
     let pendingDescription = null;
@@ -764,6 +779,7 @@ async function runHybridExport(project, toast, o, destPath) {
       pendingDescription = null;
       pendingWriteCount += 1;
       encodedWriteChain = encodedWriteChain.then(async () => {
+        const tIpc0 = performance.now();
         try {
           const res = await window.motion.exportWriteEncoded(jobId, chunks, description);
           if (!res || !res.ok) {
@@ -771,6 +787,7 @@ async function runHybridExport(project, toast, o, destPath) {
             throw new Error((res && res.reason) || 'encoder rejected a chunk');
           }
         } finally {
+          diag.ipcWriteMs += performance.now() - tIpc0;
           pendingWriteCount = Math.max(0, pendingWriteCount - 1);
         }
       }).catch((err) => {
@@ -933,9 +950,22 @@ async function runHybridExport(project, toast, o, destPath) {
       let motionKey = false;
       if (prevCam) {
         const dLevel = Math.abs(camNow.level - prevCam.level);
-        const dPos = Math.hypot(camNow.cx - prevCam.cx, camNow.cy - prevCam.cy) * Math.max(camNow.level, prevCam.level);
-        // Large discontinuity only — smooth zoom stays on the GOP + bitrate.
-        if (dLevel > 0.06 || dPos > 0.05) motionKey = true;
+        const dPos = Math.hypot(camNow.cx - prevCam.cx, camNow.cy - prevCam.cy)
+          * Math.max(camNow.level, prevCam.level);
+        // Fast: tighter thresholds + continuous zoom → more IDRs (limits HW
+        // P-frame drift on zoom-out / website UI scroll). High: large jumps only.
+        const levelThresh = isFastMode ? 0.03 : 0.06;
+        const posThresh = isFastMode ? 0.025 : 0.05;
+        if (dLevel > levelThresh || dPos > posThresh) motionKey = true;
+        // While zoomed in and still moving, refresh IDR every ~0.5s in Fast.
+        if (
+          isFastMode
+          && camNow.level > 1.02
+          && (dLevel > 0.008 || dPos > 0.008)
+          && n % Math.max(1, Math.round(o.fps * 0.5)) === 0
+        ) {
+          motionKey = true;
+        }
       }
       prevCam = camNow;
 
@@ -950,6 +980,7 @@ async function runHybridExport(project, toast, o, destPath) {
         };
         if (vfSupportsColorSpace) vfInit.colorSpace = vfColorSpace;
         let vf;
+        const tVf0 = performance.now();
         try {
           vf = new VideoFrame(canvas, vfInit);
         } catch (_) {
@@ -958,24 +989,31 @@ async function runHybridExport(project, toast, o, destPath) {
           delete vfInit.colorSpace;
           vf = new VideoFrame(canvas, vfInit);
         }
+        diag.videoFrameMs += performance.now() - tVf0;
         try {
           // Backpressure without per-frame flush or setTimeout spin.
           if (videoEncoder.encodeQueueSize > encodeQueueLimit) {
+            const tWait0 = performance.now();
             await waitForEncodeQueue(videoEncoder, encodeQueueLimit);
+            diag.encodeWaitMs += performance.now() - tWait0;
             if (encodeError) throw encodeError;
           }
           // Force IDR on GOP boundary + large camera discontinuities.
           // HW encoders may still emit extra IDRs — fine with AVCC one-chunk samples.
           const keyFrame = !!forceKey || motionKey || n % gopFrames === 0;
           // encode() copies synchronously before return; close only after.
+          const tCall0 = performance.now();
           videoEncoder.encode(vf, { keyFrame });
+          diag.encodeCallMs += performance.now() - tCall0;
         } finally {
           closeVideoFrame(vf);
         }
         // Pipeline IPC writes — only stall render if the write chain is deep.
         if (encodedBatch.length >= ENCODED_BATCH) flushEncoded();
         if (pendingWriteCount >= MAX_PENDING_WRITES) {
+          const tIpcWait0 = performance.now();
           await encodedWriteChain;
+          diag.ipcWriteMs += performance.now() - tIpcWait0;
           if (encodeError) throw encodeError;
         }
       } else {
@@ -1065,8 +1103,10 @@ async function runHybridExport(project, toast, o, destPath) {
         throw new Error((end && end.reason) || 'encoding failed');
       }
     }
+    diag.muxMs += performance.now() - tMux0;
 
     if (project.hasAudio && window.motion.exportMuxAudio) {
+      const tAudio0 = performance.now();
       const prep = audioPrep ? await audioPrep : null;
       if (prep && prep.multiSegment) {
         toast('Exported without audio — audio is only muxed for un-split clips in this build.', 'info');
@@ -1088,8 +1128,8 @@ async function runHybridExport(project, toast, o, destPath) {
       } else {
         toast('Exported without audio — audio is only muxed for un-split clips in this build.', 'info');
       }
+      diag.audioMs += performance.now() - tAudio0;
     }
-    diag.muxMs += performance.now() - tMux0;
 
     setStatus('Saving…', 0.99);
     const saved = await window.motion.exportSaveResult(jobId, exportFileName(project, 'mp4'));
@@ -1109,9 +1149,11 @@ async function runHybridExport(project, toast, o, destPath) {
     diag.targetFps = o.fps;
     const finalDiag = finalizeDiagnostics(diag, totalFrames, performance.now() - wall0, o.fps);
     logExportDiagnostics(finalDiag, { isDev: isDevBuild() });
+    showExportTimingSummary(finalDiag);
     if (isDevBuild()) {
       toast(finalDiag.pathBanner, finalDiag.engine.startsWith('FAST') ? 'success' : 'info');
     }
+    toast(formatTimingSummary(finalDiag), 'info');
   } catch (err) {
     console.error('MP4 export failed', err);
     toast(`MP4 export failed: ${friendlyExportError(err)}`, 'error');
@@ -1158,8 +1200,8 @@ export function openExportDialog(project, toast) {
     const hint = sel('#exp-mode-hint');
     if (hint) {
       hint.textContent = fast
-        ? 'Faster. Uses hardware encoding when available. Rare artifacts possible on heavy zoom/camera motion.'
-        : 'Best quality, fewer artifacts. Slower.';
+        ? 'Faster. Hardware encode + higher bitrate; extra keyframes on zoom. Rare artifacts still possible on extreme motion.'
+        : 'Best quality, fewer artifacts. Software encode preferred. Slower.';
       hint.style.color = fast ? '#d4a017' : '#6e6e73';
     }
   };
@@ -1276,7 +1318,7 @@ function ensureDialog() {
             <span>
               <strong style="color:#f2f2f5;font-size:13px;">High quality</strong>
               <span style="display:block;color:#6e6e73;font-size:11.5px;margin-top:2px;line-height:1.35;">
-                Best quality, fewer artifacts. Slower.
+                Best quality, fewer artifacts. Software encode preferred. Slower.
               </span>
             </span>
           </label>
@@ -1285,7 +1327,7 @@ function ensureDialog() {
             <span>
               <strong style="color:#f2f2f5;font-size:13px;">Fast</strong>
               <span style="display:block;color:#d4a017;font-size:11.5px;margin-top:2px;line-height:1.35;">
-                Faster. Uses hardware encoding when available. Rare artifacts possible on heavy zoom/camera motion.
+                Faster. Hardware encode + higher bitrate; extra keyframes on zoom. Rare artifacts still possible on extreme motion.
               </span>
             </span>
           </label>
@@ -1307,6 +1349,10 @@ function showOverlay(visible, title) {
   const overlay = document.getElementById('export-overlay');
   overlay.hidden = !visible;
   if (title) document.getElementById('export-title').textContent = title;
+  if (visible) {
+    const diagEl = document.getElementById('export-diag');
+    if (diagEl) diagEl.textContent = '';
+  }
 }
 
 function setStatus(text, progress) {
@@ -1315,4 +1361,13 @@ function setStatus(text, progress) {
     document.getElementById('export-progress').style.width =
       `${Math.round(progress * 100)}%`;
   }
+}
+
+/** Show per-stage timing on the export overlay (and leave it readable in console). */
+function showExportTimingSummary(diag) {
+  const el = document.getElementById('export-diag');
+  if (!el) return;
+  const summary = diag.timingSummary || formatTimingSummary(diag);
+  el.textContent = summary;
+  setStatus(`${diag.pathBanner || 'Export complete'}`, 1);
 }
