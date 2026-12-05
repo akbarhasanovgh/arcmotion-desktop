@@ -35,12 +35,21 @@ const WEBCAM_MIMES = [
   'video/webm',
 ];
 
+const SYSAUDIO_STORAGE_KEY = 'motionlite.sysaudio.v1';
+function loadSysAudioPref() {
+  try { return localStorage.getItem(SYSAUDIO_STORAGE_KEY) === '1'; } catch (_) { return false; }
+}
+function saveSysAudioPref(on) {
+  try { localStorage.setItem(SYSAUDIO_STORAGE_KEY, on ? '1' : '0'); } catch (_) { /* ignore */ }
+}
+
 const state = {
   screens: [],           // screen sources from desktopCapturer
   displaySource: null,   // armed screen source
   crop: null,            // { dip, px, norm, displayId } or null
   camId: null,
   micId: null,
+  sysAudio: loadSysAudioPref(),
   recording: null,       // { rec, webcamRec, timer }
   meter: null,           // { stream, ctx, raf }
   busy: false,
@@ -247,6 +256,16 @@ function syncPillLabels() {
   $('#tb-camera').classList.toggle('armed', !!state.camId);
   $('#tb-mic-label').textContent = state.micId ? shortLabel(cachedLabel('mic')) : 'No mic';
   $('#tb-mic').classList.toggle('armed', !!state.micId);
+
+  const sysBtn = $('#tb-sysaudio');
+  const sysLbl = $('#tb-sysaudio-label');
+  if (sysBtn && sysLbl) {
+    sysLbl.textContent = state.sysAudio ? 'System ✓' : 'Sys audio';
+    sysBtn.classList.toggle('armed', !!state.sysAudio);
+    sysBtn.title = state.sysAudio
+      ? 'System audio ON — capturing Windows desktop/app sound as a separate mixer track'
+      : 'System audio OFF — click to capture Windows desktop/app sound';
+  }
 
   const qLabel = PRESET_LABELS[state.quality.preset] || 'Balanced';
   $('#tb-quality-label').textContent = state.quality.preset === 'custom' ? 'Custom' : qLabel.slice(0, 4);
@@ -566,7 +585,8 @@ async function beginRecording({ countdown = true } = {}) {
     const acquired = await acquireScreenStreamWithFallback(
       state.displaySource,
       state.quality,
-      (msg) => tbToast(msg, 'info', 3600)
+      (msg) => tbToast(msg, 'info', 3600),
+      { systemAudio: !!state.sysAudio }
     );
     screen = acquired.screen;
     if (acquired.config) state.quality = saveRecordingQuality(acquired.config);
@@ -603,6 +623,7 @@ async function beginRecording({ countdown = true } = {}) {
       state.micId ? { deviceId: state.micId } : false,
       {
         screen,
+        systemAudio: !!state.sysAudio,
         quality: state.quality,
         onToast: (msg) => tbToast(msg, 'info', 3600),
       }
@@ -628,6 +649,9 @@ async function beginRecording({ countdown = true } = {}) {
     }
     if (screen && screen.stream) {
       stopStreamTracks(screen.stream);
+    }
+    if (screen && screen.systemAudioStream) {
+      stopStreamTracks(screen.systemAudioStream);
     }
     if (webcamRec) {
       try { await webcamRec.stop(); } catch (_) { /* ignore */ }
@@ -692,6 +716,7 @@ async function stopAndHandoff() {
     const meta = {
       mimeType: raw.mimeType,
       webcamMimeType: webcamBlob ? webcamBlob.type || 'video/webm' : null,
+      systemAudioMimeType: raw.systemAudioMimeType || 'audio/webm',
       bounds: raw.bounds,
       cursor: raw.cursorData,
       clicks: raw.clicks,
@@ -701,12 +726,14 @@ async function stopAndHandoff() {
       duration: raw.duration,
       crop: state.crop ? state.crop.norm : null,
       micUsed,
+      systemAudioUsed: !!raw.systemAudioUsed,
       cursorExcluded: raw.cursorExcluded !== false,
     };
 
     const res = await window.motion.handoffRecording({
       video: await raw.videoBlob.arrayBuffer(),
       webcam: webcamBlob ? await webcamBlob.arrayBuffer() : null,
+      systemAudio: raw.systemAudioBlob ? await raw.systemAudioBlob.arrayBuffer() : null,
       meta,
     });
     if (!res || !res.ok) {
@@ -803,6 +830,19 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#tb-mic').addEventListener('click', async () => {
     await openPopover('pop-mic');
     if (!$('#pop-mic').hidden) loadDevices();
+  });
+  $('#tb-sysaudio').addEventListener('click', () => {
+    closePopovers();
+    state.sysAudio = !state.sysAudio;
+    saveSysAudioPref(state.sysAudio);
+    syncPillLabels();
+    tbToast(
+      state.sysAudio
+        ? 'System audio capture enabled (separate mixer track).'
+        : 'System audio capture disabled.',
+      'info',
+      1800
+    );
   });
   $('#tb-open').addEventListener('click', openProject);
   $('#tb-settings').addEventListener('click', async () => {

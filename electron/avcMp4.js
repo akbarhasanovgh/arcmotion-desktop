@@ -53,17 +53,42 @@ function fullBox(type, version, flags, ...parts) {
 }
 
 /**
+ * Return true if `buf` is already a structurally valid 4-byte length-prefixed
+ * AVCC access unit (every NAL length chains cleanly to `buf.length` and every
+ * NAL header has forbidden_zero_bit == 0 and a non-zero nal_unit_type).
+ *
+ * CRITICAL: Without this check, any AVCC NAL whose length is 256..511 bytes
+ * (0x00 0x00 0x01 XX) starts with `00 00 01` and was previously misclassified
+ * as Annex-B, shredding valid frames into corrupted H.264 garbage!
+ *
+ * @param {Buffer} buf
+ * @returns {boolean}
+ */
+function isValidAvcc(buf) {
+  if (!buf || buf.length < 5) return false;
+  let off = 0;
+  let count = 0;
+  while (off + 4 <= buf.length) {
+    const len = buf.readUInt32BE(off);
+    off += 4;
+    if (len === 0 || off + len > buf.length) return false;
+    const hdr = buf[off];
+    if ((hdr & 0x80) !== 0 || (hdr & 0x1f) === 0) return false;
+    off += len;
+    count += 1;
+  }
+  return count > 0 && off === buf.length;
+}
+
+/**
  * Convert annex-B (start-code) payload to AVCC (4-byte length prefixes).
- * If the buffer already looks like AVCC (first 4 bytes = remaining length),
- * return it unchanged.
+ * If the buffer is already valid AVCC, return it unchanged.
  * @param {Buffer} buf
  * @returns {Buffer}
  */
 function annexBToAvcc(buf) {
   if (!buf || buf.length < 4) return buf;
-  // Heuristic: AVCC first NAL length should equal remaining bytes for a
-  // single-NAL chunk, or be < buf.length - 4 for multi-NAL. Annex-B starts
-  // with 00 00 01 or 00 00 00 01.
+  if (isValidAvcc(buf)) return buf;
   const b0 = buf[0];
   const b1 = buf[1];
   const b2 = buf[2];

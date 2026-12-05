@@ -21,6 +21,12 @@ import {
 } from './engine/backgrounds.js';
 import { coerceCursorExcluded } from './engine/CursorEraser.js';
 import { autoPreviewScale } from './engine/exportmath.js';
+import { normalizeRedactions } from './engine/redactions.js';
+import { defaultAudioSettings } from './engine/audiomaster.js';
+import { defaultMotionAndVisualSettings } from './engine/motionfx.js';
+import { defaultBrandingSettings } from './engine/branding.js';
+import { normalizeAnnotations } from './engine/annotations.js';
+import { normalizeChapters } from './engine/chapters.js';
 
 const WALLPAPER_IDS = new Set(WALLPAPER_ASSETS.map((w) => w.id));
 
@@ -149,11 +155,13 @@ async function startRecording() {
     return;
   }
   const withMic = $('#mic-toggle').checked;
+  const withSysAudio = !!($('#sysaudio-toggle') && $('#sysaudio-toggle').checked);
 
   const btn = $('#start-recording');
   btn.disabled = true;
   try {
     state.activeRecorder = await startCapture(source, withMic, {
+      systemAudio: withSysAudio,
       quality: state.quality,
       onToast: (msg) => toast(msg, 'info'),
     });
@@ -272,6 +280,28 @@ async function loadVideoBlob(blob, { muted = true } = {}) {
   return { video, videoUrl };
 }
 
+async function loadAudioBlob(blob, { loop = false } = {}) {
+  const url = URL.createObjectURL(blob);
+  const audio = document.createElement('audio');
+  audio.preload = 'auto';
+  audio.loop = !!loop;
+  audio.src = url;
+  await new Promise((resolve) => {
+    let done = false;
+    const settle = () => {
+      if (done) return;
+      done = true;
+      audio.onloadedmetadata = null;
+      audio.onerror = null;
+      resolve();
+    };
+    audio.onloadedmetadata = settle;
+    audio.onerror = settle;
+    setTimeout(settle, 2000);
+  });
+  return { audio, url };
+}
+
 // Default settings for a fresh project (shared by recorded + restored paths).
 function defaultSettings() {
   return {
@@ -316,6 +346,22 @@ function defaultSettings() {
     camRound: 50, // 0..50 → displayed as 0..100% roundness
     camMirror: false,
     camHide: false,
+    // Vertical smart framing (9:16 Reels/Shorts auto-tracking).
+    verticalTrack: true,
+    // Audio handling on speed-ramped segments (false = pitch-preserved atempo).
+    muteFastSegments: false,
+    // Keystroke & Shortcut HUD overlay.
+    keystrokeEnabled: false,
+    keystrokeMode: 'shortcuts',
+    keystrokePos: 'bc',
+    keystrokeScale: 1,
+    // Studio Audio Mastering, Dual-Track Mixer, Background Music & Click SFX.
+    ...defaultAudioSettings(),
+    // Phase 2: Zoom Motion Blur, 2.5D Perspective Tilt, Crisp Vector Cursor & Webcam Studio.
+    ...defaultMotionAndVisualSettings(),
+    // Phase 3: macOS Window Chrome, Corner Watermark, Intro/Outro Title Cards.
+    ...defaultBrandingSettings(),
+    watermarkImage: null,
   };
 }
 
@@ -355,7 +401,17 @@ async function buildProject(raw) {
     ...c,
     t: raw.wheels[i].t,
   }));
-  const keys = (raw.keys || []).map((k) => ({ t: k.t }));
+  const keys = (raw.keys || []).map((k) => {
+    const out = { t: k.t };
+    if (typeof k.keycode === 'number') out.keycode = k.keycode;
+    if (k.ctrlKey) out.ctrlKey = true;
+    if (k.shiftKey) out.shiftKey = true;
+    if (k.altKey) out.altKey = true;
+    if (k.metaKey) out.metaKey = true;
+    if (typeof k.label === 'string' && k.label) out.label = k.label;
+    if (k.manual) out.manual = true;
+    return out;
+  });
 
   // Area recording: samples are normalized to the FULL display frame; remap
   // them into the crop's own 0..1 space so the compositor (which shows only
@@ -400,6 +456,9 @@ async function buildProject(raw) {
     bounds,
     crop,
     webcam: null,
+    systemAudio: null,
+    music: null,
+    waveform: null,
     cursorRaw,
     cursorSmooth,
     clicks,
@@ -412,6 +471,9 @@ async function buildProject(raw) {
     trim: { inMs: 0, outMs: durationMs },
     segments: [{ inMs: 0, outMs: durationMs }],
     zooms,
+    redactions: [],
+    annotations: [],
+    chapters: [],
     settings,
     // Capture may still report cursor exclusion; compositor leaves native cursor as-is.
     cursorExcluded: coerceCursorExcluded(raw.cursorExcluded),
@@ -419,6 +481,20 @@ async function buildProject(raw) {
     hasAudio: !!raw.micUsed,
     hasExported: false,
   };
+  // Attach captured system audio track if recorded in classic mode.
+  if (raw.systemAudioBlob && raw.systemAudioBlob.size > 0) {
+    try {
+      const { audio, url } = await loadAudioBlob(raw.systemAudioBlob);
+      project.systemAudio = {
+        audio,
+        url,
+        blob: raw.systemAudioBlob,
+        mimeType: raw.systemAudioMimeType || 'audio/webm',
+      };
+    } catch (err) {
+      console.warn('System audio clip failed to load:', err);
+    }
+  }
   // Bake the continuous camera path the compositor samples (preview+export).
   bakeCameraPath(project);
   return project;
@@ -442,6 +518,12 @@ async function buildProjectFromSaved(blob, saved) {
   const settings = { ...defaultSettings(), ...(saved.settings || {}) };
   settings.bgImage = null; // custom images are not serialized
   settings.bgVideo = null; // video backgrounds are not serialized either
+  settings.watermarkImage = null;
+  if (typeof settings.watermarkImageDataUrl === 'string' && settings.watermarkImageDataUrl.startsWith('data:image/')) {
+    const img = new Image();
+    img.src = settings.watermarkImageDataUrl;
+    settings.watermarkImage = img;
+  }
   if (settings.backgroundId === BG_VIDEO_ID) settings.backgroundId = DEFAULT_BACKGROUND_ID;
   // Migrate removed procedural wallpaper ids to the new photographic default.
   if (!settings.backgroundId ||
@@ -474,7 +556,25 @@ async function buildProjectFromSaved(blob, saved) {
 
   const segments =
     Array.isArray(saved.segments) && saved.segments.length > 0
-      ? saved.segments.map((s) => ({ inMs: s.inMs, outMs: s.outMs }))
+      ? saved.segments.map((s) => {
+          if (s && s.type === 'freeze' && Number(s.durationMs) > 0) {
+            const fz = {
+              type: 'freeze',
+              inMs: Number(s.inMs) || 0,
+              outMs: Number(s.inMs) || 0,
+              freezeMs: Number(s.freezeMs ?? s.inMs) || 0,
+              durationMs: Number(s.durationMs),
+            };
+            if (typeof s.label === 'string' && s.label.trim()) fz.label = s.label.trim();
+            return fz;
+          }
+          const seg = { inMs: s.inMs, outMs: s.outMs };
+          if (s.speed != null && Number.isFinite(Number(s.speed)) && Math.abs(Number(s.speed) - 1) >= 1e-4) {
+            seg.speed = Number(s.speed);
+          }
+          if (s.muteAudio) seg.muteAudio = true;
+          return seg;
+        })
       : [{ inMs: 0, outMs: durationMs }];
 
   const project = {
@@ -488,6 +588,9 @@ async function buildProjectFromSaved(blob, saved) {
     bounds: saved.bounds || null,
     crop: saved.crop || null,
     webcam: null,
+    systemAudio: null,
+    music: null,
+    waveform: null,
     cursorRaw,
     cursorSmooth,
     clicks,
@@ -497,6 +600,9 @@ async function buildProjectFromSaved(blob, saved) {
     trim: { inMs: segments[0].inMs, outMs: segments[segments.length - 1].outMs },
     segments,
     zooms: Array.isArray(saved.zooms) ? saved.zooms.map((z) => ({ ...z })) : [],
+    redactions: normalizeRedactions(saved.redactions, durationMs),
+    annotations: normalizeAnnotations(saved.annotations, durationMs),
+    chapters: normalizeChapters(saved.chapters, durationMs),
     settings,
     cursorExcluded: coerceCursorExcluded(saved.cursorExcluded),
     hasAudio: !!saved.hasAudio,
@@ -550,6 +656,44 @@ async function openHandoffProject(meta) {
     }
   }
 
+  if (meta.hasSystemAudio) {
+    try {
+      const sysData = await window.motion.loadTemp('systemAudio');
+      if (sysData && sysData.byteLength > 0) {
+        const sysBlob = new Blob([sysData], { type: meta.systemAudioMimeType || 'audio/webm' });
+        const { audio: sysAudioEl, url: sysUrl } = await loadAudioBlob(sysBlob);
+        project.systemAudio = {
+          audio: sysAudioEl,
+          url: sysUrl,
+          blob: sysBlob,
+          mimeType: meta.systemAudioMimeType || 'audio/webm',
+        };
+      }
+    } catch (err) {
+      console.warn('System audio track failed to load; continuing without it.', err);
+    }
+  }
+
+  if (meta.hasMusic) {
+    try {
+      const musData = await window.motion.loadTemp('music');
+      if (musData && musData.byteLength > 0) {
+        const musBlob = new Blob([musData], { type: meta.musicMimeType || 'audio/mpeg' });
+        const { audio: musEl, url: musUrl } = await loadAudioBlob(musBlob, { loop: true });
+        project.music = {
+          audio: musEl,
+          url: musUrl,
+          blob: musBlob,
+          name: meta.musicName || 'Background music',
+          ext: meta.musicExt || 'mp3',
+          mimeType: meta.musicMimeType || 'audio/mpeg',
+        };
+      }
+    } catch (err) {
+      console.warn('Background music track failed to load; continuing without it.', err);
+    }
+  }
+
   state.project = project;
   showView('editor');
   initEditor(state.project, { toast });
@@ -569,6 +713,12 @@ function goHome() {
     URL.revokeObjectURL(state.project.videoUrl);
     if (state.project.webcam && state.project.webcam.url) {
       URL.revokeObjectURL(state.project.webcam.url);
+    }
+    if (state.project.systemAudio && state.project.systemAudio.url) {
+      URL.revokeObjectURL(state.project.systemAudio.url);
+    }
+    if (state.project.music && state.project.music.url) {
+      URL.revokeObjectURL(state.project.music.url);
     }
     state.project = null;
   }

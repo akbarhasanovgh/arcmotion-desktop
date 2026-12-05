@@ -23,8 +23,10 @@ contextBridge.exposeInMainWorld('motion', {
   exportMp4: (payload) => ipcRenderer.invoke('export:mp4', payload),
 
   // ---- Phase 5: cursor-less capture + frame-by-frame export ----
-  // Arm the desktop source that the next getDisplayMedia() call should get.
-  armCapture: (sourceId) => ipcRenderer.invoke('capture:arm', { sourceId }),
+  // Arm the desktop source (and optional Windows loopback system audio) that
+  // the next getDisplayMedia() call should get.
+  armCapture: (sourceId, opts) =>
+    ipcRenderer.invoke('capture:arm', { sourceId, ...(opts || {}) }),
   // Capture-session active flag (pauses nonessential editor idle work).
   setCaptureActive: (active) => ipcRenderer.invoke('capture:set-active', { active: !!active }),
   getCaptureHealth: () => ipcRenderer.invoke('capture:get-health'),
@@ -77,13 +79,6 @@ contextBridge.exposeInMainWorld('motion', {
   getBoot: () => ipcRenderer.invoke('app:get-boot'),
   quitApp: () => ipcRenderer.invoke('app:quit'),
 
-  // ---- license activation ----
-  getLicenseStatus: () => ipcRenderer.invoke('license:get-status'),
-  activateLicense: (key) => ipcRenderer.invoke('license:activate', { key }),
-  deactivateLicense: () => ipcRenderer.invoke('license:deactivate'),
-  openPurchasePage: () => ipcRenderer.invoke('license:open-purchase'),
-  openSupportEmail: () => ipcRenderer.invoke('license:open-support'),
-
   // Deprecated no-op (the toolbar window height is fixed now); kept so older
   // callers don't hit a missing method.
   toolbarResize: (height) => ipcRenderer.invoke('toolbar:resize', { height }),
@@ -109,10 +104,12 @@ contextBridge.exposeInMainWorld('motion', {
   },
 
   // Recording handoff: toolbar → main (temp file) → editor.
-  // payload: { video: ArrayBuffer, webcam?: ArrayBuffer, meta: object }
+  // payload: { video: ArrayBuffer, webcam?: ArrayBuffer, systemAudio?: ArrayBuffer, meta: object }
   handoffRecording: (payload) => ipcRenderer.invoke('recording:handoff', payload),
-  // which: 'video' | 'webcam' → Uint8Array (or null)
+  // which: 'video' | 'webcam' | 'systemAudio' | 'music' → Uint8Array (or null)
   loadTemp: (which) => ipcRenderer.invoke('project:load-temp', { which }),
+  // Native local audio picker for Background Music track.
+  pickMusicFile: () => ipcRenderer.invoke('audio:pick-music'),
 
   // Area selection overlay: returns { dip, px, norm, displayId } or null.
   selectArea: (opts) => ipcRenderer.invoke('area:select', opts),

@@ -37,6 +37,20 @@ const MIME_ALL = [
   'video/webm',
 ];
 
+const AUDIO_ONLY_MIMES = [
+  'audio/webm;codecs=opus',
+  'audio/webm',
+];
+
+export function pickAudioOnlyMime() {
+  for (const m of AUDIO_ONLY_MIMES) {
+    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)) {
+      return m;
+    }
+  }
+  return '';
+}
+
 /**
  * Pick a MediaRecorder mime for the requested codec, with VP9→VP8 fallback.
  *
@@ -105,8 +119,9 @@ function resolveQualityInput(quality) {
  * @param {object} [quality] persisted recording-quality config or resolved slice
  * @returns {Promise<{stream:MediaStream, cursorExcluded:boolean, px:object, quality:object}>}
  */
-export async function acquireScreenStream(source, quality) {
+export async function acquireScreenStream(source, quality, opts = {}) {
   const { resolved } = resolveQualityInput(quality);
+  const wantSystemAudio = !!(opts && opts.systemAudio);
   const displayId = source.isScreen ? source.id.split(':')[1] : undefined;
   let px = { pxWidth: 1920, pxHeight: 1080 };
   try {
@@ -121,26 +136,59 @@ export async function acquireScreenStream(source, quality) {
     (typeof window !== 'undefined' && window.motion && window.motion.platform) ||
     '';
 
-  // --- preferred: getDisplayMedia with cursor:'never' (best-effort) ---
+  // --- preferred: getDisplayMedia with cursor:'never' (+ optional WASAPI loopback system audio) ---
   try {
-    await window.motion.armCapture(source.id);
+    await window.motion.armCapture(source.id, { systemAudio: wantSystemAudio });
     const videoConstraints = {
       cursor: 'never',
       width: { ideal: dims.width, max: dims.width },
       height: { ideal: dims.height, max: dims.height },
       frameRate: { ideal: fps, max: fps },
     };
-    const stream = await navigator.mediaDevices.getDisplayMedia({
-      audio: false,
-      video: videoConstraints,
-    });
-    const track = stream.getVideoTracks()[0];
+    let rawStream = null;
+    let systemAudioUnavailable = false;
+    if (wantSystemAudio) {
+      try {
+        rawStream = await navigator.mediaDevices.getDisplayMedia({
+          audio: true,
+          video: videoConstraints,
+        });
+      } catch (audioErr) {
+        console.warn('getDisplayMedia with system audio failed, retrying video-only:', audioErr);
+        systemAudioUnavailable = true;
+        await window.motion.armCapture(source.id, { systemAudio: false });
+        rawStream = await navigator.mediaDevices.getDisplayMedia({
+          audio: false,
+          video: videoConstraints,
+        });
+      }
+    } else {
+      rawStream = await navigator.mediaDevices.getDisplayMedia({
+        audio: false,
+        video: videoConstraints,
+      });
+    }
+
+    const videoTracks = rawStream.getVideoTracks();
+    const sysAudioTracks = rawStream.getAudioTracks();
+    const stream = new MediaStream(videoTracks);
+    const systemAudioStream = sysAudioTracks.length > 0 ? new MediaStream(sysAudioTracks) : null;
+    if (wantSystemAudio && !systemAudioStream) systemAudioUnavailable = true;
+
+    const track = videoTracks[0];
     try {
       await track.applyConstraints(videoConstraints);
     } catch (_) { /* best-effort — never abort capture */ }
-    const s = (track.getSettings && track.getSettings()) || {};
+    const s = (track && track.getSettings && track.getSettings()) || {};
     const cursorExcluded = resolveCursorExcluded(s, platform);
-    return { stream, cursorExcluded, px, quality: resolved };
+    return {
+      stream,
+      systemAudioStream,
+      systemAudioUnavailable,
+      cursorExcluded,
+      px,
+      quality: resolved,
+    };
   } catch (err) {
     console.warn('getDisplayMedia (cursor:never) failed, falling back to desktopCapturer path:', err);
   }
@@ -161,14 +209,21 @@ export async function acquireScreenStream(source, quality) {
     audio: false,
     video: { mandatory },
   });
-  return { stream, cursorExcluded: false, px, quality: resolved };
+  return {
+    stream,
+    systemAudioStream: null,
+    systemAudioUnavailable: wantSystemAudio,
+    cursorExcluded: false,
+    px,
+    quality: resolved,
+  };
 }
 
 /**
  * Try acquiring a screen stream, stepping down preset tiers on failure.
  * @returns {Promise<{screen: object, toasts: string[]}>}
  */
-export async function acquireScreenStreamWithFallback(source, quality, onToast) {
+export async function acquireScreenStreamWithFallback(source, quality, onToast, opts = {}) {
   let config = quality || loadRecordingQuality();
   const toasts = [];
   let lastErr = null;
@@ -176,7 +231,7 @@ export async function acquireScreenStreamWithFallback(source, quality, onToast) 
   for (let guard = 0; guard < 5; guard++) {
     const resolved = resolvePresetSettings(config);
     try {
-      const screen = await acquireScreenStream(source, config);
+      const screen = await acquireScreenStream(source, config, opts);
       return { screen, toasts, config };
     } catch (err) {
       lastErr = err;
@@ -210,7 +265,9 @@ export async function startCapture(source, withMic, opts = {}) {
   const captureToasts = [];
 
   if (!screen) {
-    const acquired = await acquireScreenStreamWithFallback(source, config, onToast);
+    const acquired = await acquireScreenStreamWithFallback(source, config, onToast, {
+      systemAudio: !!opts.systemAudio,
+    });
     screen = acquired.screen;
     config = acquired.config;
     resolved = screen.quality || resolvePresetSettings(config);
@@ -220,6 +277,10 @@ export async function startCapture(source, withMic, opts = {}) {
   }
 
   const videoStream = screen.stream;
+  const systemAudioStream = screen.systemAudioStream || null;
+  if (screen.systemAudioUnavailable) {
+    captureToasts.push('System audio unavailable — recording without desktop sound.');
+  }
   const px = screen.px;
   const cursorExcluded = !!screen.cursorExcluded;
 
@@ -250,6 +311,9 @@ export async function startCapture(source, withMic, opts = {}) {
           : 'mic:default'
       )
     : null;
+  const sysAudioSessionId = systemAudioStream
+    ? registerCaptureSession('sysaudio', systemAudioStream, 'sysaudio:loopback')
+    : null;
 
   const trackSettings = videoStream.getVideoTracks()[0]?.getSettings?.() || {};
   const capW = trackSettings.width || scaledDimensions(px.pxWidth, px.pxHeight, resolved.scale).width;
@@ -272,6 +336,9 @@ export async function startCapture(source, withMic, opts = {}) {
 
   const detachWatchers = [];
   for (const t of combined.getTracks()) detachWatchers.push(watchTrackHealth(t));
+  if (systemAudioStream) {
+    for (const t of systemAudioStream.getTracks()) detachWatchers.push(watchTrackHealth(t));
+  }
 
   let recorder;
   try {
@@ -283,6 +350,7 @@ export async function startCapture(source, withMic, opts = {}) {
     for (const d of detachWatchers) d();
     unregisterCaptureSession(screenSessionId);
     if (micSessionId) unregisterCaptureSession(micSessionId);
+    if (sysAudioSessionId) unregisterCaptureSession(sysAudioSessionId);
     const next = fallbackPreset(resolved.preset);
     if (next && !opts._retried) {
       const msg =
@@ -292,6 +360,7 @@ export async function startCapture(source, withMic, opts = {}) {
       stopStreamTracks(combined);
       stopStreamTracks(micStream);
       stopStreamTracks(videoStream);
+      stopStreamTracks(systemAudioStream);
       return startCapture(source, withMic, {
         ...opts,
         screen: null,
@@ -300,6 +369,32 @@ export async function startCapture(source, withMic, opts = {}) {
       });
     }
     throw err;
+  }
+
+  // Dedicated MediaRecorder for Windows loopback system audio so mic and
+  // desktop audio stay completely separate for dual-track mixing & auto-ducking.
+  let sysAudioRecorder = null;
+  let sysAudioMime = '';
+  const sysAudioChunks = [];
+  if (systemAudioStream && systemAudioStream.getAudioTracks().length > 0) {
+    try {
+      sysAudioMime = pickAudioOnlyMime();
+      sysAudioRecorder = new MediaRecorder(systemAudioStream, {
+        mimeType: sysAudioMime || undefined,
+        audioBitsPerSecond: 192_000,
+      });
+      const sysQueue = makeBoundedChunkQueue(sysAudioChunks, {
+        onDrop: (n) => {
+          console.warn(`[ARCMOTION CAPTURE] system-audio chunk queue overflow, dropped ${n} chunks`);
+        },
+      });
+      sysAudioRecorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) sysQueue.push(e.data);
+      };
+    } catch (sysErr) {
+      console.warn('System audio MediaRecorder unavailable, continuing without system audio:', sysErr);
+      sysAudioRecorder = null;
+    }
   }
 
   const chunks = [];
@@ -322,6 +417,12 @@ export async function startCapture(source, withMic, opts = {}) {
     await new Promise((resolve, reject) => {
       recorder.onstart = () => {
         recordingStartTime = Date.now();
+        if (sysAudioRecorder) {
+          try { sysAudioRecorder.start(250); } catch (e) {
+            console.warn('System audio recorder failed to start:', e);
+            sysAudioRecorder = null;
+          }
+        }
         resolve();
       };
       recorder.onerror = (e) => reject(e.error || new Error('MediaRecorder failed to start'));
@@ -335,6 +436,7 @@ export async function startCapture(source, withMic, opts = {}) {
     for (const d of detachWatchers) d();
     unregisterCaptureSession(screenSessionId);
     if (micSessionId) unregisterCaptureSession(micSessionId);
+    if (sysAudioSessionId) unregisterCaptureSession(sysAudioSessionId);
     endCaptureMetrics();
     if (window.motion && window.motion.setCaptureActive) {
       window.motion.setCaptureActive(false).catch(() => {});
@@ -342,6 +444,7 @@ export async function startCapture(source, withMic, opts = {}) {
     stopStreamTracks(combined);
     stopStreamTracks(micStream);
     stopStreamTracks(videoStream);
+    stopStreamTracks(systemAudioStream);
     throw err;
   }
 
@@ -361,9 +464,13 @@ export async function startCapture(source, withMic, opts = {}) {
     try {
       if (recorder.state !== 'inactive') recorder.stop();
     } catch (_) { /* ignore */ }
+    try {
+      if (sysAudioRecorder && sysAudioRecorder.state !== 'inactive') sysAudioRecorder.stop();
+    } catch (_) { /* ignore */ }
     for (const d of detachWatchers) d();
     unregisterCaptureSession(screenSessionId);
     if (micSessionId) unregisterCaptureSession(micSessionId);
+    if (sysAudioSessionId) unregisterCaptureSession(sysAudioSessionId);
     endCaptureMetrics();
     if (window.motion && window.motion.setCaptureActive) {
       window.motion.setCaptureActive(false).catch(() => {});
@@ -371,6 +478,7 @@ export async function startCapture(source, withMic, opts = {}) {
     stopStreamTracks(combined);
     stopStreamTracks(micStream);
     stopStreamTracks(videoStream);
+    stopStreamTracks(systemAudioStream);
     throw err;
   }
 
@@ -384,6 +492,7 @@ export async function startCapture(source, withMic, opts = {}) {
   return {
     source,
     micUsed: !!micStream,
+    systemAudioUsed: !!sysAudioRecorder,
     cursorExcluded,
     qualityPreset: resolved.preset,
 
@@ -395,7 +504,7 @@ export async function startCapture(source, withMic, opts = {}) {
         console.warn('stopRecording IPC failed', err);
       }
 
-      const blob = await new Promise((resolve) => {
+      const stopMain = new Promise((resolve) => {
         recorder.onstop = () =>
           resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
         try {
@@ -406,12 +515,37 @@ export async function startCapture(source, withMic, opts = {}) {
         }
       });
 
+      const stopSys = sysAudioRecorder
+        ? new Promise((resolve) => {
+            sysAudioRecorder.onstop = () =>
+              resolve(
+                sysAudioChunks.length > 0
+                  ? new Blob(sysAudioChunks, { type: sysAudioMime || 'audio/webm' })
+                  : null
+              );
+            try {
+              if (sysAudioRecorder.state !== 'inactive') sysAudioRecorder.stop();
+              else resolve(
+                sysAudioChunks.length > 0
+                  ? new Blob(sysAudioChunks, { type: sysAudioMime || 'audio/webm' })
+                  : null
+              );
+            } catch (_) {
+              resolve(null);
+            }
+          })
+        : Promise.resolve(null);
+
+      const [blob, systemAudioBlob] = await Promise.all([stopMain, stopSys]);
+
       for (const d of detachWatchers) d();
       stopStreamTracks(combined);
       stopStreamTracks(micStream);
       stopStreamTracks(videoStream);
+      stopStreamTracks(systemAudioStream);
       unregisterCaptureSession(screenSessionId);
       if (micSessionId) unregisterCaptureSession(micSessionId);
+      if (sysAudioSessionId) unregisterCaptureSession(sysAudioSessionId);
       endCaptureMetrics();
       if (window.motion && window.motion.setCaptureActive) {
         window.motion.setCaptureActive(false).catch(() => {});
@@ -421,6 +555,9 @@ export async function startCapture(source, withMic, opts = {}) {
         videoBlob: blob,
         mimeType: mimeType || 'video/webm',
         micUsed: !!micStream,
+        systemAudioBlob: systemAudioBlob && systemAudioBlob.size > 0 ? systemAudioBlob : null,
+        systemAudioMimeType: sysAudioMime || 'audio/webm',
+        systemAudioUsed: !!(systemAudioBlob && systemAudioBlob.size > 0),
         cursorData: meta.cursor || [],
         clicks: meta.clicks || [],
         // Auto-director signals (empty when the global hook is unavailable).

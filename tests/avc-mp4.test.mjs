@@ -75,6 +75,22 @@ test('annexBToAvcc leaves AVCC payloads unchanged', () => {
   assert.deepEqual(out, avcc);
 });
 
+test('REGRESSION: annexBToAvcc preserves AVCC NALs of length 256..511 (00 00 01 XX prefix)', () => {
+  // Any 4-byte AVCC length in [256, 511] starts with 0x00 0x00 0x01 XX,
+  // which previously tricked annexBToAvcc into shredding valid H.264 frames!
+  const nal = Buffer.alloc(347, 0xaa);
+  nal[0] = 0x41; // valid non-IDR slice header
+  nal[100] = 0x00; nal[101] = 0x00; nal[102] = 0x01; // accidental bytes inside payload
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(nal.length, 0);
+  const avcc = Buffer.concat([len, nal]);
+  assert.equal(avcc[0], 0);
+  assert.equal(avcc[1], 0);
+  assert.equal(avcc[2], 1);
+  const out = annexBToAvcc(avcc);
+  assert.deepEqual(out, avcc);
+});
+
 test('extractSpsPps + buildAvcC round-trip from annex-B keyframe', () => {
   // Minimal fake SPS (type 7) / PPS (type 8) with profile/compat/level bytes.
   const sps = Buffer.from([0x67, 0x64, 0x00, 0x1f, 0xac, 0xd9]);

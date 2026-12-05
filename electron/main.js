@@ -1,10 +1,9 @@
-const { app, BrowserWindow, ipcMain, desktopCapturer, screen, dialog, session, globalShortcut, Tray, Menu, Notification, nativeImage, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, desktopCapturer, screen, dialog, session, globalShortcut, Tray, Menu, Notification, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const { pathToFileURL } = require('url');
 const { spawn } = require('child_process');
-const license = require('./license');
-const licenseConfig = require('./license-config');
 const {
   createAvcMp4Job,
   setDescription,
@@ -17,24 +16,13 @@ const {
 // Default launch: floating recorder toolbar (Phase 4). The full editor window
 // opens only after a recording is handed off. `--editor` restores the classic
 // single-window flow (home/source-picker) for debugging.
-// `--skip-license` bypasses activation for local development ONLY.
-// Packaged builds (Setup/Portable) can NEVER skip — even if the flag is present.
+// ArcMotion is 100% free and local-first — no activation or license gate.
 const CLASSIC_MODE = process.argv.includes('--editor');
-const WANT_SKIP_LICENSE = process.argv.includes('--skip-license');
-const SKIP_LICENSE = license.resolveSkipLicense(WANT_SKIP_LICENSE, app.isPackaged);
-if (WANT_SKIP_LICENSE && app.isPackaged) {
-  console.warn('[license] Ignoring --skip-license in packaged build.');
-}
 
 let editorWin = null;
 let toolbarWin = null;
 let areaWin = null;
 let countdownWin = null;
-let licenseWin = null;
-let appBooted = false;
-let licenseActive = false;
-let licenseCheckTimer = null;
-const LICENSE_CHECK_INTERVAL_MS = license.REVALIDATE_INTERVAL_MS;
 
 // --- Cursor tracking state ---------------------------------------------------
 // We can only read the global cursor position from the main process, so we poll
@@ -69,11 +57,12 @@ try {
 // then pulls the file back through `project:load-temp`. Temp files are more
 // robust than shuttling multi-GB buffers through a second IPC hop, and they
 // are cleaned up on quit.
-let pendingProject = null; // { meta, videoPath, webcamPath }
+let pendingProject = null; // { meta, videoPath, webcamPath, sysAudioPath, musicPath }
 const tempFiles = new Set();
 
-function writeTemp(prefix, buffer) {
-  const p = path.join(os.tmpdir(), `motionlite-${prefix}-${Date.now()}-${Math.round(Math.random() * 1e6)}.webm`);
+function writeTemp(prefix, buffer, ext = 'webm') {
+  const safeExt = String(ext || 'webm').replace(/[^a-z0-9]/gi, '') || 'webm';
+  const p = path.join(os.tmpdir(), `motionlite-${prefix}-${Date.now()}-${Math.round(Math.random() * 1e6)}.${safeExt}`);
   fs.writeFileSync(p, Buffer.from(new Uint8Array(buffer)));
   tempFiles.add(p);
   return p;
@@ -92,7 +81,7 @@ function cleanTempFiles() {
 // The renderer measures the pill after layout and asks main to fit the window
 // to it via `toolbar:fit` (width-only, re-centered, bottom-anchored). This
 // generous default avoids an initial clip flash before the first measurement.
-const TOOLBAR_W = 860;
+const TOOLBAR_W = 940;
 const TOOLBAR_MIN_W = 460;
 // The toolbar window is created at a FIXED height tall enough to hold the pill
 // AND any popover above it. Its HEIGHT never changes — resizing the height of a
@@ -118,10 +107,6 @@ function toolbarBounds(height, width = toolbarWidth) {
 }
 
 function createToolbarWindow() {
-  if (!canUseApp()) {
-    createLicenseWindow();
-    return null;
-  }
   if (toolbarWin && !toolbarWin.isDestroyed()) {
     toolbarWin.show();
     return toolbarWin;
@@ -130,6 +115,7 @@ function createToolbarWindow() {
   toolbarWin = new BrowserWindow({
     ...b,
     frame: false,
+    thickFrame: false,
     transparent: true,
     resizable: false,
     skipTaskbar: true,
@@ -169,126 +155,21 @@ function createToolbarWindow() {
   return toolbarWin;
 }
 
-function createLicenseWindow() {
-  if (licenseWin && !licenseWin.isDestroyed()) {
-    licenseWin.focus();
-    return licenseWin;
-  }
-  licenseWin = new BrowserWindow({
-    width: 480,
-    height: 520,
-    resizable: false,
-    maximizable: false,
-    minimizable: false,
-    closable: true,
-    backgroundColor: '#1c1c1e',
-    title: 'Activate ArcMotion',
-    autoHideMenuBar: true,
-    icon: appIconPath(),
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-    },
-  });
-  licenseWin.loadFile(path.join(__dirname, '..', 'src', 'license.html'));
-  licenseWin.on('closed', () => {
-    licenseWin = null;
-    if (!appBooted) app.quit();
-  });
-  if (process.argv.includes('--dev')) {
-    licenseWin.webContents.openDevTools({ mode: 'detach' });
-  }
-  return licenseWin;
-}
-
 function openMainWindows() {
-  appBooted = true;
   if (CLASSIC_MODE) createEditorWindow();
   else createToolbarWindow();
 }
 
-function canUseApp() {
-  return license.canUseApp(SKIP_LICENSE, licenseActive);
-}
-
+// ArcMotion is 100% free — always allow all features with no activation gate.
 function requireLicensed() {
-  if (canUseApp()) return true;
-  createLicenseWindow();
-  return false;
+  return true;
 }
 
-function stopLicensePolling() {
-  if (licenseCheckTimer) {
-    clearInterval(licenseCheckTimer);
-    licenseCheckTimer = null;
-  }
-}
-
-function startLicensePolling() {
-  stopLicensePolling();
-  if (SKIP_LICENSE) return;
-  licenseCheckTimer = setInterval(() => {
-    runLicenseCheck().catch((err) => console.error('License check failed:', err));
-  }, LICENSE_CHECK_INTERVAL_MS);
-}
-
-function revokeLicense(message) {
-  licenseActive = false;
-  appBooted = false;
-  stopLicensePolling();
-  stopCursorTracking();
-  unregisterRecorderShortcuts();
-  destroyRecorderTray();
-  settleArea(null);
-  settleCountdown();
-  if (toolbarWin && !toolbarWin.isDestroyed()) {
-    try { toolbarWin.webContents.send('license:revoked', { message: message || null }); } catch (_) {}
-    toolbarWin.close();
-  }
-  if (editorWin && !editorWin.isDestroyed()) editorWin.close();
-  license.clearStored();
-  createLicenseWindow();
-}
-
-async function runLicenseCheck() {
-  if (SKIP_LICENSE) return;
-  const result = await license.revalidate();
-  if (result.ok) return;
-  revokeLicense(result.message || result.reason);
-}
-
-async function requireLicensedOnline() {
-  if (SKIP_LICENSE) return true;
-  if (!licenseActive) {
-    createLicenseWindow();
-    return false;
-  }
-  const result = await license.revalidate();
-  if (result.ok) return true;
-  revokeLicense(result.message || result.reason);
-  return false;
-}
-
-async function bootApp() {
-  license.setUserDataPath(app.getPath('userData'));
-  const result = await license.bootstrap({ skip: SKIP_LICENSE });
-  if (!result.ok) {
-    licenseActive = false;
-    appBooted = false;
-    createLicenseWindow();
-    return;
-  }
-  licenseActive = true;
+function bootApp() {
   openMainWindows();
-  startLicensePolling();
 }
 
 function createEditorWindow() {
-  if (!canUseApp()) {
-    createLicenseWindow();
-    return null;
-  }
   if (editorWin && !editorWin.isDestroyed()) {
     editorWin.show();
     editorWin.focus();
@@ -299,7 +180,7 @@ function createEditorWindow() {
     height: 900,
     minWidth: 1080,
     minHeight: 680,
-    backgroundColor: '#0b0d12',
+    backgroundColor: '#1c1c1e',
     title: 'ArcMotion',
     autoHideMenuBar: true,
     icon: appIconPath(),
@@ -337,13 +218,8 @@ app.whenReady().then(() => {
   // the cursor in — the renderer reports cursorExcluded:false and the
   // compositor's CursorEraser removes it before drawing the synthetic cursor.
   // Recording is never blocked when exclusion is unverified.
-  session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+  session.defaultSession.setDisplayMediaRequestHandler(async (request, callback) => {
     try {
-      if (!canUseApp()) {
-        try { callback(null); } catch (_) { /* already settled */ }
-        createLicenseWindow();
-        return;
-      }
       const sources = await desktopCapturer.getSources({
         types: ['screen', 'window'],
         thumbnailSize: { width: 0, height: 0 },
@@ -352,8 +228,15 @@ app.whenReady().then(() => {
         sources.find((s) => s.id === armedCaptureSourceId) ||
         sources.find((s) => s.id.startsWith('screen')) ||
         sources[0];
-      if (src) callback({ video: src });
-      else callback(null);
+      if (src) {
+        if (armedSystemAudio && request && request.audioRequested && process.platform === 'win32') {
+          callback({ video: src, audio: 'loopback' });
+        } else {
+          callback({ video: src });
+        }
+      } else {
+        callback(null);
+      }
     } catch (err) {
       console.error('display-media handler failed:', err);
       try { callback(null); } catch (_) { /* already settled */ }
@@ -376,7 +259,6 @@ app.on('window-all-closed', () => {
 });
 
 app.on('will-quit', () => {
-  stopLicensePolling();
   stopCursorTracking();
   cleanTempFiles();
   destroyRecorderTray();
@@ -391,40 +273,6 @@ ipcMain.handle('app:get-boot', () => ({
 
 ipcMain.handle('app:quit', () => {
   app.quit();
-});
-
-// --- IPC: license activation ---------------------------------------------------
-ipcMain.handle('license:get-status', () => license.getStatus());
-
-ipcMain.handle('license:activate', async (_evt, { key } = {}) => {
-  const result = await license.activate(key);
-  if (!result.ok) return result;
-  licenseActive = true;
-  if (licenseWin && !licenseWin.isDestroyed()) licenseWin.close();
-  openMainWindows();
-  startLicensePolling();
-  return result;
-});
-
-ipcMain.handle('license:deactivate', async () => {
-  const result = await license.deactivate();
-  licenseActive = false;
-  appBooted = false;
-  stopLicensePolling();
-  if (toolbarWin && !toolbarWin.isDestroyed()) toolbarWin.close();
-  if (editorWin && !editorWin.isDestroyed()) editorWin.close();
-  createLicenseWindow();
-  return result;
-});
-
-ipcMain.handle('license:open-purchase', async () => {
-  await shell.openExternal(licenseConfig.purchaseUrl);
-  return { ok: true };
-});
-
-ipcMain.handle('license:open-support', async () => {
-  await shell.openExternal(licenseConfig.supportTelegram);
-  return { ok: true };
 });
 
 // Deprecated no-op: the toolbar window HEIGHT is fixed and never resizes
@@ -616,6 +464,7 @@ ipcMain.handle('toolbar:set-visible', (_evt, { visible } = {}) => {
 // display-media request handler above resolves to the armed source without
 // showing any picker UI.
 let armedCaptureSourceId = null;
+let armedSystemAudio = false;
 /** True while a MediaRecorder capture session is active (toolbar/classic). */
 let captureActive = false;
 /** Count of Chromium MF "Failed to reserve output capture buffer" observations. */
@@ -652,10 +501,11 @@ function attachCaptureConsoleWatch(win) {
   });
 }
 
-ipcMain.handle('capture:arm', (_evt, { sourceId } = {}) => {
+ipcMain.handle('capture:arm', (_evt, { sourceId, systemAudio } = {}) => {
   if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   armedCaptureSourceId = sourceId || null;
-  return { ok: true };
+  armedSystemAudio = !!systemAudio;
+  return { ok: true, systemAudio: armedSystemAudio };
 });
 
 ipcMain.handle('capture:set-active', (_evt, { active } = {}) => {
@@ -840,8 +690,16 @@ function startCursorTracking() {
           y: e.y,
         });
       });
-      hook.on('keydown', () => {
-        keySamples.push({ t: Date.now() - recordStartTime });
+      hook.on('keydown', (e) => {
+        const sample = { t: Date.now() - recordStartTime };
+        if (e && typeof e.keycode === 'number') {
+          sample.keycode = e.keycode;
+          if (e.ctrlKey) sample.ctrlKey = true;
+          if (e.shiftKey) sample.shiftKey = true;
+          if (e.altKey) sample.altKey = true;
+          if (e.metaKey) sample.metaKey = true;
+        }
+        keySamples.push(sample);
       });
       hook.start();
     } catch (_) {
@@ -872,19 +730,24 @@ function stopCursorTracking() {
 }
 
 // --- IPC: recording handoff (toolbar → main → editor) -------------------------
-// Payload: { video: ArrayBuffer, webcam?: ArrayBuffer, meta: {...} }.
+// Payload: { video: ArrayBuffer, webcam?: ArrayBuffer, systemAudio?: ArrayBuffer, meta: {...} }.
 // Writes the blobs to temp files, remembers them as the pending project, then
 // opens the editor window (which pulls the data back via app:get-boot +
 // project:load-temp) and hides the toolbar.
-ipcMain.handle('recording:handoff', (_evt, { video, webcam, meta } = {}) => {
+ipcMain.handle('recording:handoff', (_evt, { video, webcam, systemAudio, meta } = {}) => {
   if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   if (!video || video.byteLength === 0) {
     return { ok: false, reason: 'empty recording' };
   }
-  // Replace any previous pending temp files.
+  // Replace any previous pending temp files (never unlink user's saved project files).
   if (pendingProject) {
-    for (const p of [pendingProject.videoPath, pendingProject.webcamPath]) {
-      if (!p) continue;
+    for (const p of [
+      pendingProject.videoPath,
+      pendingProject.webcamPath,
+      pendingProject.sysAudioPath,
+      pendingProject.musicPath,
+    ]) {
+      if (!p || !tempFiles.has(p)) continue;
       try { fs.unlinkSync(p); } catch (_) {}
       tempFiles.delete(p);
     }
@@ -894,10 +757,20 @@ ipcMain.handle('recording:handoff', (_evt, { video, webcam, meta } = {}) => {
   if (webcam && webcam.byteLength > 0) {
     webcamPath = writeTemp('webcam', webcam);
   }
+  let sysAudioPath = null;
+  if (systemAudio && systemAudio.byteLength > 0) {
+    sysAudioPath = writeTemp('sysaudio', systemAudio);
+  }
   pendingProject = {
-    meta: { ...(meta || {}), hasWebcam: !!webcamPath },
+    meta: {
+      ...(meta || {}),
+      hasWebcam: !!webcamPath,
+      hasSystemAudio: !!sysAudioPath,
+    },
     videoPath,
     webcamPath,
+    sysAudioPath,
+    musicPath: null,
   };
   // Recording is over: drop the global shortcuts and keep the toolbar hidden
   // while the editor takes over.
@@ -912,9 +785,56 @@ ipcMain.handle('recording:handoff', (_evt, { video, webcam, meta } = {}) => {
 ipcMain.handle('project:load-temp', (_evt, { which } = {}) => {
   if (!requireLicensed()) return null;
   if (!pendingProject) return null;
-  const p = which === 'webcam' ? pendingProject.webcamPath : pendingProject.videoPath;
+  const p =
+    which === 'webcam' ? pendingProject.webcamPath
+    : which === 'systemAudio' ? pendingProject.sysAudioPath
+    : which === 'music' ? pendingProject.musicPath
+    : pendingProject.videoPath;
   if (!p || !fs.existsSync(p)) return null;
   return fs.readFileSync(p);
+});
+
+// Pick a local audio file for the Background Music track.
+ipcMain.handle('audio:pick-music', async (evt) => {
+  if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
+  const parent = BrowserWindow.fromWebContents(evt.sender);
+  const { canceled, filePaths } = await dialog.showOpenDialog(parent || undefined, {
+    title: 'Choose background music',
+    properties: ['openFile'],
+    filters: [
+      { name: 'Audio files', extensions: ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'webm'] },
+      { name: 'All files', extensions: ['*'] },
+    ],
+  });
+  if (canceled || !filePaths || !filePaths[0]) return { ok: false, canceled: true };
+  try {
+    const filePath = filePaths[0];
+    const stat = fs.statSync(filePath);
+    if (stat.size === 0) return { ok: false, reason: 'Audio file is empty' };
+    if (stat.size > 150 * 1024 * 1024) {
+      return { ok: false, reason: 'Music file exceeds 150 MB limit' };
+    }
+    const ext = path.extname(filePath).replace(/^\./, '').toLowerCase() || 'mp3';
+    const mimeMap = {
+      mp3: 'audio/mpeg',
+      wav: 'audio/wav',
+      m4a: 'audio/mp4',
+      aac: 'audio/aac',
+      ogg: 'audio/ogg',
+      flac: 'audio/flac',
+      webm: 'audio/webm',
+    };
+    const data = fs.readFileSync(filePath);
+    return {
+      ok: true,
+      name: path.basename(filePath),
+      ext,
+      mimeType: mimeMap[ext] || 'audio/mpeg',
+      data,
+    };
+  } catch (err) {
+    return { ok: false, reason: err.message || String(err) };
+  }
 });
 
 // --- IPC: area selection overlay ----------------------------------------------
@@ -949,6 +869,7 @@ ipcMain.handle('area:select', (_evt, { displayId, initial } = {}) => {
       width: b.width,
       height: b.height,
       frame: false,
+      thickFrame: false,
       transparent: true,
       resizable: false,
       movable: false,
@@ -1042,6 +963,7 @@ ipcMain.handle('countdown:run', (_evt, { displayId, seconds } = {}) => {
       width: b.width,
       height: b.height,
       frame: false,
+      thickFrame: false,
       transparent: true,
       resizable: false,
       movable: false,
@@ -1076,7 +998,17 @@ ipcMain.handle('countdown:run', (_evt, { displayId, seconds } = {}) => {
 ipcMain.on('countdown:done', () => settleCountdown());
 
 // --- IPC: minimal project save/open (.motionlite JSON + webm alongside) --------
-ipcMain.handle('project:save', async (evt, { json, videoData, webcamData, defaultName } = {}) => {
+ipcMain.handle('project:save', async (evt, {
+  json,
+  videoData,
+  webcamData,
+  systemAudioData,
+  musicData,
+  musicExt,
+  musicName,
+  musicMimeType,
+  defaultName,
+} = {}) => {
   if (!requireLicensed()) return { saved: false, reason: 'not_licensed' };
   const parent = BrowserWindow.fromWebContents(evt.sender);
   const { canceled, filePath } = await dialog.showSaveDialog(parent || undefined, {
@@ -1089,15 +1021,29 @@ ipcMain.handle('project:save', async (evt, { json, videoData, webcamData, defaul
     const base = filePath.replace(/\.motionlite$/i, '');
     const videoFile = path.basename(base) + '.webm';
     const webcamFile = path.basename(base) + '.cam.webm';
+    const sysAudioFile = path.basename(base) + '.sys.webm';
+    const safeMusicExt = String(musicExt || 'mp3').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'mp3';
+    const musicFile = path.basename(base) + `.music.${safeMusicExt}`;
 
     const doc = JSON.parse(json);
     doc.videoFile = videoFile;
     doc.webcamFile = webcamData ? webcamFile : null;
+    doc.systemAudioFile = systemAudioData ? sysAudioFile : null;
+    doc.musicFile = musicData ? musicFile : null;
+    doc.musicName = musicData ? (musicName || musicFile) : null;
+    doc.musicExt = musicData ? safeMusicExt : null;
+    doc.musicMimeType = musicData ? (musicMimeType || 'audio/mpeg') : null;
 
     fs.writeFileSync(filePath, JSON.stringify(doc, null, 2));
     fs.writeFileSync(path.join(path.dirname(filePath), videoFile), Buffer.from(new Uint8Array(videoData)));
     if (webcamData) {
       fs.writeFileSync(path.join(path.dirname(filePath), webcamFile), Buffer.from(new Uint8Array(webcamData)));
+    }
+    if (systemAudioData) {
+      fs.writeFileSync(path.join(path.dirname(filePath), sysAudioFile), Buffer.from(new Uint8Array(systemAudioData)));
+    }
+    if (musicData) {
+      fs.writeFileSync(path.join(path.dirname(filePath), musicFile), Buffer.from(new Uint8Array(musicData)));
     }
     return { saved: true, filePath };
   } catch (err) {
@@ -1129,19 +1075,37 @@ ipcMain.handle('project:open', async (evt) => {
       const p = path.join(dir, saved.webcamFile);
       if (fs.existsSync(p)) webcamPath = p;
     }
+    let sysAudioPath = null;
+    if (saved.systemAudioFile) {
+      const p = path.join(dir, saved.systemAudioFile);
+      if (fs.existsSync(p)) sysAudioPath = p;
+    }
+    let musicPath = null;
+    if (saved.musicFile) {
+      const p = path.join(dir, saved.musicFile);
+      if (fs.existsSync(p)) musicPath = p;
+    }
 
     pendingProject = {
       meta: {
         saved,
         mimeType: 'video/webm',
         webcamMimeType: 'video/webm',
+        systemAudioMimeType: 'audio/webm',
         hasWebcam: !!webcamPath,
+        hasSystemAudio: !!sysAudioPath,
+        hasMusic: !!musicPath,
+        musicName: saved.musicName || saved.musicFile || null,
+        musicExt: saved.musicExt || 'mp3',
+        musicMimeType: saved.musicMimeType || 'audio/mpeg',
         crop: saved.crop || null,
       },
       // Loaded straight from the user's files — do NOT register them as temp
       // files, they must survive quit.
       videoPath,
       webcamPath,
+      sysAudioPath,
+      musicPath,
     };
     createEditorWindow();
     if (toolbarWin && !toolbarWin.isDestroyed()) toolbarWin.hide();
@@ -1170,22 +1134,44 @@ ipcMain.handle('file:save', async (evt, { data, defaultName, filters }) => {
 
 // --- ffmpeg helpers ----------------------------------------------------------
 function resolveFfmpeg() {
-  let ffmpegPath;
+  const exe = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+  const candidates = [];
+
+  // 1) Bundled extraResources (always outside app.asar — works in Setup,
+  //    Portable, and win-unpacked builds without relying on require()).
+  if (process.resourcesPath) {
+    candidates.push(path.join(process.resourcesPath, 'ffmpeg', exe));
+    candidates.push(
+      path.join(process.resourcesPath, 'app.asar.unpacked', 'node_modules', 'ffmpeg-static', exe)
+    );
+  }
+
+  // 2) Standard ffmpeg-static resolution (dev + unpacked). Never double-replace
+  //    `app.asar.unpacked` into `app.asar.unpacked.unpacked`.
   try {
     // eslint-disable-next-line global-require
-    ffmpegPath = require('ffmpeg-static');
-  } catch (_) {
-    return { path: null, reason: 'ffmpeg-static is not installed (run: npm install ffmpeg-static)' };
+    const p = require('ffmpeg-static');
+    if (typeof p === 'string' && p) {
+      const unpacked = p.replace(/app\.asar(?!\.unpacked)/, 'app.asar.unpacked');
+      candidates.push(unpacked);
+      if (unpacked !== p) candidates.push(p);
+    }
+  } catch (_) { /* fall through to direct path checks */ }
+
+  // 3) Relative to electron/ directory (works in dev and local runs).
+  const rel = path.join(__dirname, '..', 'node_modules', 'ffmpeg-static', exe)
+    .replace(/app\.asar(?!\.unpacked)/, 'app.asar.unpacked');
+  candidates.push(rel);
+
+  for (const c of candidates) {
+    try {
+      if (c && fs.existsSync(c)) return { path: c, reason: null };
+    } catch (_) { /* try next */ }
   }
-  // In a packaged app node_modules lives inside app.asar, but binaries cannot
-  // be spawned from inside the archive — ffmpeg-static must be unpacked.
-  if (ffmpegPath && ffmpegPath.includes('app.asar')) {
-    ffmpegPath = ffmpegPath.replace('app.asar', 'app.asar.unpacked');
-  }
-  if (!ffmpegPath || !fs.existsSync(ffmpegPath)) {
-    return { path: null, reason: `ffmpeg binary missing at ${ffmpegPath || '(unresolved)'}` };
-  }
-  return { path: ffmpegPath, reason: null };
+  return {
+    path: null,
+    reason: `ffmpeg binary missing (checked: ${candidates.slice(0, 3).join(', ') || 'none'})`,
+  };
 }
 
 ipcMain.handle('ffmpeg:check', () => {
@@ -1350,8 +1336,54 @@ ipcMain.handle('export:cache-invalidate', (_evt, { keepHashes } = {}) => {
 // trades encode time vs file size — visual quality target is the CRF value.
 // (Previously max/ultra used `slow`, which made exports much slower for no
 // meaningful quality gain at these CRFs.)
-function encoderArgs(format, quality) {
+// Cached hardware 8K HEVC encoder probe (runs once per app session when
+// exporting >4K where H.264 hardware silicon hits its 4096px ceiling).
+let cachedHwHevc = undefined; // null = none, or 'hevc_nvenc' | 'hevc_qsv' | 'hevc_amf'
+
+function probeHwHevcEncoder(ffmpegPath) {
+  if (cachedHwHevc !== undefined) return cachedHwHevc;
+  const { spawnSync } = require('child_process');
+  const candidates = ['hevc_nvenc', 'hevc_qsv', 'hevc_amf'];
+  for (const enc of candidates) {
+    try {
+      const res = spawnSync(
+        ffmpegPath,
+        [
+          '-y', '-f', 'lavfi', '-i', 'color=c=black:s=256x256:r=30:d=0.05',
+          '-c:v', enc, '-pix_fmt', enc === 'hevc_qsv' ? 'nv12' : 'yuv420p',
+          '-f', 'null', '-',
+        ],
+        { windowsHide: true, timeout: 4000, stdio: 'ignore' }
+      );
+      if (res && res.status === 0) {
+        cachedHwHevc = enc;
+        console.log(`[export] Detected hardware HEVC encoder for >4K: ${enc}`);
+        return enc;
+      }
+    } catch (_) { /* try next */ }
+  }
+  cachedHwHevc = null;
+  return null;
+}
+
+function encoderArgs(format, quality, dims = null, ffmpegPath = null) {
   const q = String(quality || 'high').toLowerCase();
+  if (format === 'gif') {
+    const colors = q === 'standard' ? 128 : 256;
+    const dither = q === 'standard' ? 'bayer:bayer_scale=3' : 'sierra2_4a';
+    return [
+      '-filter_complex',
+      `split[s0][s1];[s0]palettegen=stats_mode=diff:max_colors=${colors}[p];[s1][p]paletteuse=dither=${dither}:diff_mode=rectangle`,
+      '-loop', '0',
+    ];
+  }
+  if (format === 'webp') {
+    const qv = q === 'max' ? '92' : q === 'ultra' ? '88' : q === 'standard' ? '72' : '82';
+    return [
+      '-c:v', 'libwebp', '-lossless', '0', '-compression_level', '4',
+      '-q:v', qv, '-loop', '0',
+    ];
+  }
   if (format === 'webm') {
     const crf =
       q === 'max' ? '18' : q === 'ultra' ? '24' : q === 'standard' ? '36' : '30';
@@ -1361,10 +1393,39 @@ function encoderArgs(format, quality) {
       '-pix_fmt', 'yuv420p',
     ];
   }
+  // >4K (e.g. 8K 6912×4320 / 7680×4320): H.264 GPU hardware caps at 4096px,
+  // whereas GPU HEVC (NVENC / QSV / AMF) encodes full 8K in hardware at 5–15×
+  // CPU speed with universal hvc1 MP4 compatibility.
+  const isOver4k = dims && (dims.w > 4096 || dims.h > 4096);
+  if (isOver4k && ffmpegPath) {
+    const hw = probeHwHevcEncoder(ffmpegPath);
+    if (hw === 'hevc_nvenc') {
+      const cq = q === 'max' ? '15' : q === 'ultra' ? '17' : q === 'standard' ? '23' : '19';
+      return [
+        '-c:v', 'hevc_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', cq, '-b:v', '0',
+        '-pix_fmt', 'yuv420p', '-tag:v', 'hvc1', '-movflags', '+faststart',
+      ];
+    }
+    if (hw === 'hevc_qsv') {
+      const gq = q === 'max' ? '17' : q === 'ultra' ? '19' : q === 'standard' ? '25' : '21';
+      return [
+        '-c:v', 'hevc_qsv', '-preset', 'fast', '-global_quality', gq,
+        '-pix_fmt', 'nv12', '-tag:v', 'hvc1', '-movflags', '+faststart',
+      ];
+    }
+    if (hw === 'hevc_amf') {
+      const qp = q === 'max' ? '17' : q === 'ultra' ? '19' : q === 'standard' ? '25' : '21';
+      return [
+        '-c:v', 'hevc_amf', '-quality', 'balanced', '-rc', 'cqp',
+        '-qp_i', qp, '-qp_p', qp,
+        '-pix_fmt', 'yuv420p', '-tag:v', 'hvc1', '-movflags', '+faststart',
+      ];
+    }
+  }
   const crf =
-    q === 'max' ? '14' : q === 'ultra' ? '16' : q === 'standard' ? '22' : '19';
+    q === 'max' ? '14' : q === 'ultra' ? '16' : q === 'standard' ? '21' : '18';
   return [
-    '-c:v', 'libx264', '-preset', 'medium', '-crf', crf,
+    '-c:v', 'libx264', '-preset', isOver4k ? 'veryfast' : 'fast', '-crf', crf,
     '-threads', '0',
     '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
   ];
@@ -1402,6 +1463,12 @@ function cleanupFrameJob(job) {
   try { if (job.mdatPath) fs.unlinkSync(job.mdatPath); } catch (_) {}
   try { if (job.audioPath) fs.unlinkSync(job.audioPath); } catch (_) {}
   try { if (job.audioSrcPath) fs.unlinkSync(job.audioSrcPath); } catch (_) {}
+  if (Array.isArray(job.audioTempFiles)) {
+    for (const f of job.audioTempFiles) {
+      try { if (f) fs.unlinkSync(f); } catch (_) {}
+    }
+    job.audioTempFiles = [];
+  }
 }
 
 // Native Save As — called BEFORE export starts so the user picks the path first.
@@ -1424,8 +1491,8 @@ ipcMain.handle('export:begin-frames', (_evt, { width, height, fps, format, quali
   const w = Math.max(2, Math.round(Number(width) || 0));
   const h = Math.max(2, Math.round(Number(height) || 0));
   const rate = Math.max(1, Math.min(120, Number(fps) || 30));
-  // MP4-only product path; webm kept only for internal/legacy callers.
-  const fmt = format === 'webm' ? 'webm' : 'mp4';
+  const fmt =
+    format === 'webm' || format === 'gif' || format === 'webp' ? format : 'mp4';
   if (w % 2 || h % 2) return { ok: false, reason: `dimensions must be even (got ${w}×${h})` };
 
   const id = ++frameJobSeq;
@@ -1435,7 +1502,7 @@ ipcMain.handle('export:begin-frames', (_evt, { width, height, fps, format, quali
     '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${w}x${h}`, '-r', String(rate),
     '-i', '-',
     '-an',
-    ...encoderArgs(fmt, quality),
+    ...encoderArgs(fmt, quality, { w, h }, ffmpegPath),
     outPath,
   ];
 
@@ -1477,7 +1544,7 @@ ipcMain.handle('export:begin-frames', (_evt, { width, height, fps, format, quali
   });
   proc.stdin.on('error', () => { /* EPIPE when ffmpeg dies mid-write; surfaced via exit code */ });
   frameJobs.set(id, job);
-  return { ok: true, id };
+  return { ok: true, id, hwEncoder: (w > 4096 || h > 4096) ? cachedHwHevc : null };
 });
 
 // WebCodecs path:
@@ -1840,39 +1907,192 @@ ipcMain.handle('export:end-frames', async (_evt, { id } = {}) => {
   return { ok: true, size };
 });
 
+let cachedClickSfxMod = null;
+async function loadClickSfxModule() {
+  if (cachedClickSfxMod) return cachedClickSfxMod;
+  const modUrl = pathToFileURL(path.join(__dirname, '..', 'src', 'js', 'engine', 'clicksfx.js')).href;
+  cachedClickSfxMod = await import(modUrl);
+  return cachedClickSfxMod;
+}
+
+/** Fast check (~20ms) whether a staged media file actually contains an audio stream. */
+function fileHasAudioStream(ffmpegPath, filePath) {
+  try {
+    const { spawnSync } = require('child_process');
+    const r = spawnSync(ffmpegPath, ['-hide_banner', '-i', filePath], {
+      windowsHide: true,
+      timeout: 3000,
+      encoding: 'utf8',
+    });
+    const out = `${r.stderr || ''}\n${r.stdout || ''}`;
+    return /Stream\s+#\d+:\d+[^:\n]*:\s*Audio:/i.test(out);
+  } catch (_) {
+    return true; // fail-open if probe errors
+  }
+}
+
+/**
+ * Stage multi-track studio audio inputs (mic, system, looped music, synthesized
+ * tactile click WAV) to temp files and return ordered ffmpeg `-i` args.
+ */
+async function stageStudioAudioInputs(job, studioGraph, tracks, tag, ffmpegPath) {
+  const inputArgs = [];
+  const staged = [];
+  const t = tracks || {};
+  const ts = `${Date.now()}-${job.id}-${tag}`;
+  const fallbackDur = Math.max(0.5, Number(studioGraph.totalDurationSec) || 1);
+
+  const trackFile = (p) => {
+    staged.push(p);
+    if (!Array.isArray(job.audioTempFiles)) job.audioTempFiles = [];
+    job.audioTempFiles.push(p);
+  };
+
+  for (const inp of studioGraph.inputs || []) {
+    if (inp.kind === 'mic') {
+      if (!t.mic || t.mic.byteLength === 0) throw new Error('missing mic audio track');
+      const p = path.join(os.tmpdir(), `motionlite-mic-${ts}.webm`);
+      fs.writeFileSync(p, Buffer.from(new Uint8Array(t.mic)));
+      trackFile(p);
+      if (ffmpegPath && !fileHasAudioStream(ffmpegPath, p)) {
+        // Guard: if source webm lacks an audio stream, feed silent 48kHz stereo so
+        // system audio / music / click SFX in the same filtergraph never crash.
+        inputArgs.push('-f', 'lavfi', '-t', String(fallbackDur + 1), '-i', 'anullsrc=r=48000:cl=stereo');
+      } else {
+        inputArgs.push('-i', p);
+      }
+    } else if (inp.kind === 'system') {
+      if (!t.system || t.system.byteLength === 0) throw new Error('missing system audio track');
+      const p = path.join(os.tmpdir(), `motionlite-sys-${ts}.webm`);
+      fs.writeFileSync(p, Buffer.from(new Uint8Array(t.system)));
+      trackFile(p);
+      if (ffmpegPath && !fileHasAudioStream(ffmpegPath, p)) {
+        inputArgs.push('-f', 'lavfi', '-t', String(fallbackDur + 1), '-i', 'anullsrc=r=48000:cl=stereo');
+      } else {
+        inputArgs.push('-i', p);
+      }
+    } else if (inp.kind === 'music') {
+      if (!t.music || t.music.byteLength === 0) throw new Error('missing music audio track');
+      const safeExt = String(t.musicExt || 'mp3').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'mp3';
+      const p = path.join(os.tmpdir(), `motionlite-music-${ts}.${safeExt}`);
+      fs.writeFileSync(p, Buffer.from(new Uint8Array(t.music)));
+      trackFile(p);
+      if (inp.loop) inputArgs.push('-stream_loop', '-1');
+      inputArgs.push('-i', p);
+    } else if (inp.kind === 'clicks') {
+      const clk = t.clicks;
+      if (!clk || !Array.isArray(clk.timestampsMs)) throw new Error('missing click SFX metadata');
+      const p = path.join(os.tmpdir(), `motionlite-clicks-${ts}.wav`);
+      const mod = await loadClickSfxModule();
+      mod.writeClickTrackWavFile(
+        fs,
+        p,
+        clk.timestampsMs,
+        clk.totalDurationMs,
+        clk.style || 'crisp',
+        48000
+      );
+      trackFile(p);
+      inputArgs.push('-i', p);
+    }
+  }
+  return { inputArgs, staged };
+}
+
+function unlinkStagedFiles(job, files) {
+  if (!Array.isArray(files)) return;
+  const set = new Set(files);
+  for (const f of files) {
+    try { fs.unlinkSync(f); } catch (_) { /* ignore */ }
+  }
+  if (Array.isArray(job.audioTempFiles)) {
+    job.audioTempFiles = job.audioTempFiles.filter((f) => !set.has(f));
+  }
+}
+
 // Extract+encode audio in parallel with the video frame pipe (same codecs/
-// bitrates as mux-audio). When ready, mux-audio only needs `-c copy`.
-ipcMain.handle('export:prepare-audio', async (_evt, { id, data, inMs, outMs, format } = {}) => {
+// bitrates as mux-audio). Supports both legacy single-track and full Studio
+// Audio multi-track mastering (Enhance Voice, System Audio, Auto-Ducking,
+// Background Music, Tactile Click SFX). When ready, mux-audio only needs `-c copy`.
+ipcMain.handle('export:prepare-audio', async (_evt, {
+  id,
+  data,
+  inMs,
+  outMs,
+  format,
+  filterComplex,
+  mapLabel,
+  totalDurationSec,
+  studioGraph,
+  tracks,
+} = {}) => {
   if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   const job = frameJobs.get(id);
   if (!job) return { ok: false, reason: 'no such export job' };
   const { path: ffmpegPath, reason } = resolveFfmpeg();
   if (!ffmpegPath) return { ok: false, reason };
-  if (!data || data.byteLength === 0) return { ok: false, reason: 'no audio source provided' };
 
   const fmt = format === 'webm' ? 'webm' : 'mp4';
-  const srcPath = path.join(os.tmpdir(), `motionlite-audiosrc-${Date.now()}-${id}.webm`);
   const audioExt = fmt === 'webm' ? 'opus' : 'm4a';
   const audioPath = path.join(os.tmpdir(), `motionlite-audio-${Date.now()}-${id}.${audioExt}`);
-  try {
-    fs.writeFileSync(srcPath, Buffer.from(new Uint8Array(data)));
-  } catch (err) {
-    return { ok: false, reason: `could not write audio source: ${err.message}` };
-  }
-  job.audioSrcPath = srcPath;
-
-  const inSec = Math.max(0, (Number(inMs) || 0) / 1000);
-  const durSec = Math.max(0.05, ((Number(outMs) || 0) - (Number(inMs) || 0)) / 1000);
   const audioArgs = fmt === 'webm'
     ? ['-c:a', 'libopus', '-b:a', '160k']
     : ['-c:a', 'aac', '-b:a', '192k'];
-  const args = [
-    '-y',
-    '-ss', String(inSec), '-t', String(durSec), '-i', srcPath,
-    '-vn', '-map', '0:a:0?',
-    ...audioArgs,
-    audioPath,
-  ];
+
+  let args;
+  let stagedToClean = [];
+
+  if (studioGraph && studioGraph.filterComplex && Array.isArray(studioGraph.inputs) && studioGraph.inputs.length > 0) {
+    try {
+      const { inputArgs, staged } = await stageStudioAudioInputs(job, studioGraph, tracks, 'prep', ffmpegPath);
+      stagedToClean = staged;
+      const dur = Number(studioGraph.totalDurationSec || totalDurationSec) || 0;
+      args = [
+        '-y',
+        ...inputArgs,
+        '-filter_complex', studioGraph.filterComplex,
+        '-vn', '-map', studioGraph.mapLabel || '[aout]',
+        ...audioArgs,
+        ...(dur > 0 ? ['-t', String(dur)] : []),
+        audioPath,
+      ];
+    } catch (err) {
+      unlinkStagedFiles(job, stagedToClean);
+      return { ok: false, reason: `could not stage studio audio: ${err.message}` };
+    }
+  } else {
+    if (!data || data.byteLength === 0) return { ok: false, reason: 'no audio source provided' };
+    const srcPath = path.join(os.tmpdir(), `motionlite-audiosrc-${Date.now()}-${id}.webm`);
+    try {
+      fs.writeFileSync(srcPath, Buffer.from(new Uint8Array(data)));
+    } catch (err) {
+      return { ok: false, reason: `could not write audio source: ${err.message}` };
+    }
+    job.audioSrcPath = srcPath;
+    stagedToClean = [srcPath];
+
+    if (typeof filterComplex === 'string' && filterComplex.length > 0 && typeof mapLabel === 'string') {
+      args = [
+        '-y',
+        '-i', srcPath,
+        '-filter_complex', filterComplex,
+        '-vn', '-map', mapLabel,
+        ...audioArgs,
+        ...(totalDurationSec > 0 ? ['-t', String(totalDurationSec)] : []),
+        audioPath,
+      ];
+    } else {
+      const inSec = Math.max(0, (Number(inMs) || 0) / 1000);
+      const durSec = Math.max(0.05, ((Number(outMs) || 0) - (Number(inMs) || 0)) / 1000);
+      args = [
+        '-y',
+        '-ss', String(inSec), '-t', String(durSec), '-i', srcPath,
+        '-vn', '-map', '0:a:0?',
+        ...audioArgs,
+        audioPath,
+      ];
+    }
+  }
 
   const prepPromise = new Promise((resolve) => {
     let stderr = '';
@@ -1880,13 +2100,19 @@ ipcMain.handle('export:prepare-audio', async (_evt, { id, data, inMs, outMs, for
     try {
       proc = spawn(ffmpegPath, args, { windowsHide: true });
     } catch (err) {
+      unlinkStagedFiles(job, stagedToClean);
+      job.audioSrcPath = null;
       resolve({ ok: false, reason: err.message });
       return;
     }
     proc.stderr.on('data', (d) => { stderr = (stderr + d.toString()).slice(-4000); });
-    proc.on('error', (err) => resolve({ ok: false, reason: err.message }));
+    proc.on('error', (err) => {
+      unlinkStagedFiles(job, stagedToClean);
+      job.audioSrcPath = null;
+      resolve({ ok: false, reason: err.message });
+    });
     proc.on('close', (code) => {
-      try { fs.unlinkSync(srcPath); } catch (_) { /* ignore */ }
+      unlinkStagedFiles(job, stagedToClean);
       job.audioSrcPath = null;
       if (code !== 0 || !fs.existsSync(audioPath) || fs.statSync(audioPath).size === 0) {
         try { fs.unlinkSync(audioPath); } catch (_) { /* ignore */ }
@@ -1901,17 +2127,20 @@ ipcMain.handle('export:prepare-audio', async (_evt, { id, data, inMs, outMs, for
   return prepPromise;
 });
 
-// Mux the ORIGINAL captured audio into the just-encoded (video-only) file.
-// The frame pipe renders raw RGBA with `-an`, so exports are silent by design;
-// this optional pass re-attaches the source audio for the common no-split case
-// (a single, possibly-trimmed segment). The renderer passes the source webm
-// bytes plus the trimmed [inMs,outMs] range; we input-seek the audio so it
-// aligns with the edited timeline's t=0. Audio mapping is optional (`a:0?`) so
-// a source without an audio track just yields a silent output (no error).
-// On success the job's output is swapped to the muxed file so save-result
-// writes the version WITH audio.
-// If export:prepare-audio already produced job.audioPath, mux is copy-only.
-ipcMain.handle('export:mux-audio', async (_evt, { id, data, inMs, outMs, format } = {}) => {
+// Mux prepared audio (or inline multi-track/single-track audio fallback) into
+// the just-encoded video-only file. If export:prepare-audio already produced
+// job.audioPath, mux is instant `-c:v copy -c:a copy`.
+ipcMain.handle('export:mux-audio', async (_evt, {
+  id,
+  data,
+  inMs,
+  outMs,
+  format,
+  filterComplex,
+  mapLabel,
+  studioGraph,
+  tracks,
+} = {}) => {
   if (!requireLicensed()) return { ok: false, reason: 'not_licensed' };
   const job = frameJobs.get(id);
   if (!job || !fs.existsSync(job.outPath)) return { ok: false, reason: 'no encoded video to mux' };
@@ -1927,9 +2156,10 @@ ipcMain.handle('export:mux-audio', async (_evt, { id, data, inMs, outMs, format 
   const muxedPath = job.outPath.replace(/(\.[^.]+)$/, '-muxed$1');
 
   let args;
-  let cleanupSrc = null;
+  let cleanupFiles = [];
   const videoDurSec =
     job.frameCount > 0 && job.fps > 0 ? job.frameCount / job.fps : 0;
+
   if (job.audioPath && fs.existsSync(job.audioPath)) {
     args = [
       '-y',
@@ -1939,9 +2169,35 @@ ipcMain.handle('export:mux-audio', async (_evt, { id, data, inMs, outMs, format 
       '-c:v', 'copy', '-c:a', 'copy',
       ...(fmt === 'mp4' ? ['-movflags', '+faststart'] : []),
     ];
-    // Cap mux to the CFR video duration when known.
     if (videoDurSec > 0) args.push('-t', String(videoDurSec));
     args.push(muxedPath);
+  } else if (studioGraph && studioGraph.filterComplex && Array.isArray(studioGraph.inputs) && studioGraph.inputs.length > 0) {
+    try {
+      const { inputArgs, staged } = await stageStudioAudioInputs(job, studioGraph, tracks, 'mux', ffmpegPath);
+      cleanupFiles = staged;
+      // Shift input pad indices `[N:a]` by +1 because input 0 is job.outPath (video).
+      const shifted = studioGraph.filterComplex.replace(
+        /\[(\d+):a\]/g,
+        (_m, idx) => `[${Number(idx) + 1}:a]`
+      );
+      const durSec = videoDurSec > 0 ? videoDurSec : (Number(studioGraph.totalDurationSec) || 0);
+      const audioArgs = fmt === 'webm'
+        ? ['-c:a', 'libopus', '-b:a', '160k']
+        : ['-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart'];
+      args = [
+        '-y',
+        '-i', job.outPath,
+        ...inputArgs,
+        '-filter_complex', shifted,
+        '-map', '0:v:0', '-map', studioGraph.mapLabel || '[aout]',
+        '-c:v', 'copy', ...audioArgs,
+        ...(durSec > 0 ? ['-t', String(durSec)] : []),
+        muxedPath,
+      ];
+    } catch (err) {
+      unlinkStagedFiles(job, cleanupFiles);
+      return { ok: false, reason: `could not stage studio audio: ${err.message}` };
+    }
   } else {
     if (!data || data.byteLength === 0) return { ok: false, reason: 'no audio source provided' };
     const srcPath = path.join(os.tmpdir(), `motionlite-audiosrc-${Date.now()}-${id}.webm`);
@@ -1950,7 +2206,7 @@ ipcMain.handle('export:mux-audio', async (_evt, { id, data, inMs, outMs, format 
     } catch (err) {
       return { ok: false, reason: `could not write audio source: ${err.message}` };
     }
-    cleanupSrc = srcPath;
+    cleanupFiles = [srcPath];
     const inSec = Math.max(0, (Number(inMs) || 0) / 1000);
     const durSec = videoDurSec > 0
       ? videoDurSec
@@ -1958,15 +2214,29 @@ ipcMain.handle('export:mux-audio', async (_evt, { id, data, inMs, outMs, format 
     const audioArgs = fmt === 'webm'
       ? ['-c:a', 'libopus', '-b:a', '160k']
       : ['-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart'];
-    args = [
-      '-y',
-      '-i', job.outPath,
-      '-ss', String(inSec), '-t', String(durSec), '-i', srcPath,
-      '-map', '0:v:0', '-map', '1:a:0?',
-      '-c:v', 'copy', ...audioArgs,
-      '-t', String(durSec),
-      muxedPath,
-    ];
+    if (typeof filterComplex === 'string' && filterComplex.length > 0 && typeof mapLabel === 'string') {
+      const shifted = filterComplex.replace(/\[0:a\]/g, '[1:a]');
+      args = [
+        '-y',
+        '-i', job.outPath,
+        '-i', srcPath,
+        '-filter_complex', shifted,
+        '-map', '0:v:0', '-map', mapLabel,
+        '-c:v', 'copy', ...audioArgs,
+        '-t', String(durSec),
+        muxedPath,
+      ];
+    } else {
+      args = [
+        '-y',
+        '-i', job.outPath,
+        '-ss', String(inSec), '-t', String(durSec), '-i', srcPath,
+        '-map', '0:v:0', '-map', '1:a:0?',
+        '-c:v', 'copy', ...audioArgs,
+        '-t', String(durSec),
+        muxedPath,
+      ];
+    }
   }
 
   let stderr = '';
@@ -1982,7 +2252,7 @@ ipcMain.handle('export:mux-audio', async (_evt, { id, data, inMs, outMs, format 
     proc.on('error', (err) => resolve({ code: -1, err: err.message }));
     proc.on('close', (code) => resolve({ code }));
   });
-  if (cleanupSrc) { try { fs.unlinkSync(cleanupSrc); } catch (_) { /* ignore */ } }
+  unlinkStagedFiles(job, cleanupFiles);
 
   if (result.code !== 0 || !fs.existsSync(muxedPath) || fs.statSync(muxedPath).size === 0) {
     try { fs.unlinkSync(muxedPath); } catch (_) { /* ignore */ }
@@ -2010,9 +2280,15 @@ ipcMain.handle('export:save-result', async (evt, { id, defaultName } = {}) => {
   let filePath = job.destPath;
   if (!filePath) {
     const parent = BrowserWindow.fromWebContents(evt.sender);
+    const filterMap = {
+      webm: { name: 'WebM Video', extensions: ['webm'] },
+      gif: { name: 'Animated GIF', extensions: ['gif'] },
+      webp: { name: 'Animated WebP', extensions: ['webp'] },
+      mp4: { name: 'MP4 Video', extensions: ['mp4'] },
+    };
     const picked = await dialog.showSaveDialog(parent || undefined, {
       defaultPath: defaultName || `ArcMotion-export.${ext}`,
-      filters: [{ name: ext === 'webm' ? 'WebM Video' : 'MP4 Video', extensions: [ext] }],
+      filters: [filterMap[ext] || filterMap.mp4],
     });
     if (picked.canceled || !picked.filePath) {
       cleanupFrameJob(job);

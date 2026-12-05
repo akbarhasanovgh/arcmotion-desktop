@@ -87,7 +87,15 @@ export function baseDims(project, aspect) {
  * chosen resolution. 'auto' matches the source's pixel density.
  */
 export function resolveDims(project, resolution) {
-  const base = baseDims(project, project.settings && project.settings.aspect);
+  return resolveDimsForAspect(project, resolution, project.settings && project.settings.aspect);
+}
+
+/**
+ * Resolve output dimensions for a specific aspect override (used by multi-aspect
+ * batch export such as 16:9 + 9:16 without mutating project.settings).
+ */
+export function resolveDimsForAspect(project, resolution, aspect) {
+  const base = baseDims(project, aspect);
   let scale;
   if (resolution === 'auto') {
     const shortSide = Math.min(project.videoW || 1920, project.videoH || 1080);
@@ -130,6 +138,17 @@ export function exportGopSeconds(mode) {
 export function exportGopFrames(fps, mode) {
   const sec = exportGopSeconds(mode);
   return Math.max(1, Math.round(Math.max(1, Number(fps) || 30) * sec));
+}
+
+/**
+ * Minimum spacing (frames) between motion-triggered IDR keyframes.
+ * Without a cooldown, continuous zoom transitions trigger an IDR every frame,
+ * collapsing H.264 rate control (blocky frames + 3–5× slower encode).
+ */
+export function minIdrGapFrames(fps, mode) {
+  const f = Math.max(1, Number(fps) || 30);
+  const sec = mode === 'fast' ? 0.75 : 0.5;
+  return Math.max(8, Math.round(f * sec));
 }
 
 // --------------------- H.264 High-profile level selection --------------------
@@ -187,11 +206,118 @@ export function avcCodecCandidates(width, height, fps) {
   return out;
 }
 
+/**
+ * Main-profile H.264 candidates (avc1.4D40XX) for GPUs/encoders that reject
+ * High profile at a given level — dramatically faster & cleaner than dropping
+ * all the way to software VP9 + ffmpeg re-encode.
+ */
+export function avcMainCodecCandidates(width, height, fps) {
+  return avcCodecCandidates(width, height, fps).map((id) => id.replace('avc1.6400', 'avc1.4D40'));
+}
+
 /** Clamp a bitrate so it does not exceed the level's High-profile MaxBR. */
 export function clampBitrateToAvcLevel(bitrate, codecId) {
-  const level = AVC_HIGH_LEVELS.find((l) => l.id === codecId);
+  const norm = typeof codecId === 'string'
+    ? codecId.replace(/^avc1\.(?:4D40|42E0)/i, 'avc1.6400')
+    : codecId;
+  const level = AVC_HIGH_LEVELS.find((l) => l.id === norm);
   if (!level) return bitrate;
   return Math.min(bitrate, level.maxBr);
+}
+
+/**
+ * Decompose an arbitrary positive playback speed into chained ffmpeg `atempo`
+ * filters (each stage strictly within [0.5, 2.0] for pitch-preserving audio).
+ */
+export function atempoChain(speed) {
+  let s = Number(speed);
+  if (!Number.isFinite(s) || s <= 0) return [];
+  s = Math.min(16, Math.max(0.25, s));
+  if (Math.abs(s - 1) < 0.001) return [];
+  const stages = [];
+  while (s > 2.0 + 1e-6) {
+    stages.push('atempo=2');
+    s /= 2;
+  }
+  while (s < 0.5 - 1e-6) {
+    stages.push('atempo=0.5');
+    s *= 2;
+  }
+  if (Math.abs(s - 1) >= 0.001) {
+    stages.push(`atempo=${Number(s.toFixed(4))}`);
+  }
+  return stages;
+}
+
+/**
+ * Build an ffmpeg `-filter_complex` audio graph supporting multi-segment cuts,
+ * per-segment speed ramps (pitch-preserved via chained `atempo`), and optional
+ * auto-mute on sped-up segments. Input audio stream is `[0:a]`.
+ *
+ * @param {Array<{inMs: number, outMs: number, speed?: number, muteAudio?: boolean}>} segments
+ * @param {{ muteFastSegments?: boolean }} [opts]
+ */
+export function buildAudioFilterGraph(segments, opts = {}) {
+  const list = Array.isArray(segments) && segments.length > 0 ? segments : [];
+  if (list.length === 0) return null;
+  const muteFast = !!opts.muteFastSegments;
+  const parts = [];
+  const labels = [];
+  let totalSec = 0;
+
+  const hasFreeze = list.some((s) => s && s.type === 'freeze' && Number(s.durationMs) > 0);
+  for (let i = 0; i < list.length; i++) {
+    const seg = list[i];
+    const label = `[a${i}]`;
+    if (seg && seg.type === 'freeze' && Number(seg.durationMs) > 0) {
+      const holdSec = Math.max(0.05, Number(seg.durationMs) / 1000);
+      totalSec += holdSec;
+      parts.push(`anullsrc=r=48000:cl=stereo,atrim=start=0:end=${holdSec.toFixed(4)},asetpts=PTS-STARTPTS${label}`);
+      labels.push(label);
+      continue;
+    }
+    const inSec = Math.max(0, (Number(seg.inMs) || 0) / 1000);
+    const outSec = Math.max(inSec + 0.02, (Number(seg.outMs) || 0) / 1000);
+    const spd = Math.min(16, Math.max(0.25, Number(seg.speed) || 1));
+    const editDur = (outSec - inSec) / spd;
+    totalSec += editDur;
+    const muted = !!seg.muteAudio || (muteFast && spd > 1.01);
+    const filters = [
+      `atrim=start=${inSec.toFixed(4)}:end=${outSec.toFixed(4)}`,
+      'asetpts=PTS-STARTPTS',
+      ...atempoChain(spd),
+    ];
+    if (muted) filters.push('volume=0');
+    if (hasFreeze) filters.push('aformat=sample_rates=48000:channel_layouts=stereo');
+    parts.push(`[0:a]${filters.join(',')}${label}`);
+    labels.push(label);
+  }
+
+  if (labels.length === 1) {
+    return {
+      filterComplex: parts[0],
+      mapLabel: labels[0],
+      totalDurationSec: totalSec,
+    };
+  }
+  parts.push(`${labels.join('')}concat=n=${labels.length}:v=0:a=1[aout]`);
+  return {
+    filterComplex: parts.join(';'),
+    mapLabel: '[aout]',
+    totalDurationSec: totalSec,
+  };
+}
+
+/**
+ * Clamp output dimensions for animated GIF/WebP while keeping aspect ratio
+ * and even dimensions.
+ */
+export function gifDimensions(w, h, maxShortSide = 720) {
+  const cap = Math.max(120, Number(maxShortSide) || 720);
+  const shortSide = Math.min(w, h);
+  if (shortSide <= cap) return { w: even(w), h: even(h) };
+  const scale = cap / shortSide;
+  return { w: even(w * scale), h: even(h * scale) };
 }
 
 // ------------------------- Preview render-scale ------------------------------

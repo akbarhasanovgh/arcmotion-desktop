@@ -10,7 +10,7 @@ const src = join(root, 'src');
 const read = (p) => readFileSync(p, 'utf8');
 const jsFiles = readdirSync(join(src, 'js')).filter((f) => f.endsWith('.js'))
   .map((f) => join(src, 'js', f));
-const htmlFiles = ['index.html', 'toolbar.html', 'area-select.html', 'countdown.html', 'license.html']
+const htmlFiles = ['index.html', 'toolbar.html', 'area-select.html', 'countdown.html']
   .map((f) => join(src, f));
 const js = jsFiles.map(read).join('\n');
 const html = htmlFiles.map(read).join('\n');

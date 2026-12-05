@@ -8,7 +8,7 @@
 // Background: optional fast probe (isConfigSupported + 1–2 frames, ≤2s) after
 // export / on idle. Timeout or failure → keep software for High.
 
-import { even, avcCodecCandidates, clampBitrateToAvcLevel } from './exportmath.js';
+import { even, avcCodecCandidates, avcMainCodecCandidates, clampBitrateToAvcLevel } from './exportmath.js';
 
 const STORAGE_KEY = 'arcmotion.deviceExportProfile.v1';
 const PROFILE_VERSION = 2;
@@ -151,30 +151,36 @@ async function tryHwConfig(w, h, fps) {
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
     return null;
   }
-  const codecs = avcCodecCandidates(w, h, fps);
+  const codecs = [
+    ...avcCodecCandidates(w, h, fps),
+    ...avcMainCodecCandidates(w, h, fps),
+  ];
   const bitrate = clampBitrateToAvcLevel(12_000_000, codecs[0]);
-  for (const codec of codecs) {
-    const config = {
-      codec,
-      width: w,
-      height: h,
-      bitrate,
-      framerate: fps,
-      bitrateMode: 'constant',
-      latencyMode: 'quality',
-      hardwareAcceleration: 'prefer-hardware',
-      avc: { format: 'avc' },
-    };
-    try {
-      const support = await VideoEncoder.isConfigSupported(config);
-      if (!support || !support.supported) continue;
-      const cfg = { ...(support.config || config) };
-      cfg.width = w;
-      cfg.height = h;
-      cfg.hardwareAcceleration = 'prefer-hardware';
-      cfg.avc = { format: 'avc' };
-      return { config: cfg, hardwareAcceleration: 'prefer-hardware', codec };
-    } catch (_) { /* next */ }
+  for (const bitrateMode of ['variable', 'constant']) {
+    for (const codec of codecs) {
+      const config = {
+        codec,
+        width: w,
+        height: h,
+        bitrate,
+        framerate: fps,
+        bitrateMode,
+        latencyMode: 'quality',
+        hardwareAcceleration: 'prefer-hardware',
+        avc: { format: 'avc' },
+      };
+      try {
+        const support = await VideoEncoder.isConfigSupported(config);
+        if (!support || !support.supported) continue;
+        const cfg = { ...(support.config || config) };
+        cfg.width = w;
+        cfg.height = h;
+        cfg.bitrateMode = bitrateMode;
+        cfg.hardwareAcceleration = 'prefer-hardware';
+        cfg.avc = { format: 'avc' };
+        return { config: cfg, hardwareAcceleration: 'prefer-hardware', codec, bitrateMode };
+      } catch (_) { /* next */ }
+    }
   }
   return null;
 }
@@ -275,20 +281,19 @@ export async function qualifyHardwareEncoder(opts = {}) {
       };
     }
 
-    // Fast probe only proves the encoder accepts frames. High still defaults to
-    // software unless the user/device has a cached pass — we cache "config works"
-    // but do NOT flip highAllowsHardware to true from a 2-frame solid encode.
-    // Zero zoom glitches is the priority; HW for High requires explicit cache
-    // from a prior validated session (legacy v1 pass) or forceValidate.
-    const allowHw = !!opts.forceValidate;
+    // Fast probe proved the GPU hardware H.264 encoder accepts frames cleanly
+    // and emits valid decoderConfig + chunks. Enable High+HW (with VBR + IDR
+    // cooldown) unless explicitly disabled by opts.forceValidate === false.
+    const allowHw = opts.forceValidate !== false;
     return {
       ok: true,
       highAllowsHardware: allowHw,
       hardwareAcceleration: probed.hardwareAcceleration,
       codec: probed.codec,
+      bitrateMode: probed.bitrateMode,
       reason: allowHw
-        ? 'HW H.264 fast probe passed (forceValidate) — High may use HW'
-        : 'HW H.264 fast probe ok — High keeps software (zero zoom glitches; use Fast for HW)',
+        ? 'HW H.264 VBR probe passed — High uses fast hardware encode'
+        : 'HW H.264 probe ok — software forced by option',
     };
   };
 
@@ -389,7 +394,7 @@ export function scheduleBackgroundHardwareQualification(opts = {}) {
       const result = await qualifyHardwareEncoder({
         env,
         timeoutMs: opts.timeoutMs != null ? opts.timeoutMs : QUALIFY_TIMEOUT_MS,
-        forceValidate: !!opts.forceValidate,
+        forceValidate: opts.forceValidate !== false,
         frames: 2,
       });
       const profile = {

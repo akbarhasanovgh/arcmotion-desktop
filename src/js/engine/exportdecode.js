@@ -70,9 +70,9 @@ export async function probeVideoDecoder(meta, opts) {
     return null;
   }
   const codecs = codecCandidates(meta.fourcc);
-  // High-quality export: prefer software decode first — dual-source HW decode
-  // under encode load can drop/duplicate frames. Fast mode prefers HW for speed.
-  const preferHw = !!(opts && opts.preferHardware);
+  // Prefer hardware decode by default for massive throughput (falls back
+  // cleanly to software when unsupported or when preferHardware === false).
+  const preferHw = !(opts && opts.preferHardware === false);
   const hwModes = preferHw
     ? ['prefer-hardware', 'no-preference', 'prefer-software']
     : ['prefer-software', 'prefer-hardware', 'no-preference'];
@@ -142,6 +142,8 @@ export class SequentialSourceDecoder {
     this._error = null;
     this._nextPacket = 0;
     this._current = null;
+    this._currentPacketIdx = -1;
+    this._resetCount = 0;
     this._chain = Promise.resolve();
     this._closed = false;
   }
@@ -156,6 +158,7 @@ export class SequentialSourceDecoder {
 
   _open() {
     this._error = null;
+    this._currentPacketIdx = -1;
     this._decoder = new VideoDecoder({
       output: (frame) => {
         closeVideoFrame(this._current);
@@ -174,8 +177,10 @@ export class SequentialSourceDecoder {
   }
 
   async _resetToKeyframe(packetIndex) {
+    this._resetCount += 1;
     closeVideoFrame(this._current);
     this._current = null;
+    this._currentPacketIdx = -1;
     if (this._decoder) {
       try { this._decoder.close(); } catch (_) { /* ignore */ }
       this._decoder = null;
@@ -212,18 +217,29 @@ export class SequentialSourceDecoder {
     if (!packets.length) throw new Error('no decode packets');
 
     const needIdx = packetIndexAtOrBefore(packets, targetMs);
+    const needMs = packets[needIdx].timestampMs;
+
+    // Fast path: the exact packet we need is already decoded in `_current`
+    // (common during VFR static pauses and 30fps→60fps upsampling). Clone in O(1)
+    // without feeding anything or resetting the decoder.
+    if (this._current && this._currentPacketIdx === needIdx) {
+      if (typeof this._current.clone === 'function') {
+        try {
+          return this._current.clone();
+        } catch (_) { /* fall through */ }
+      }
+    }
+
     const lastDecoded = this._nextPacket - 1;
     const curMs = this._current ? this._current.timestamp / 1000 : -Infinity;
 
-    // Jump backward, or re-decode when we already consumed the target packet
-    // but transferred/closed `_current` (caller owns frames from frameAt).
+    // Jump backward (e.g. loop wrap or seek backward), or re-decode when we
+    // already consumed the target packet without clone support.
     if (
       lastDecoded > needIdx ||
       (lastDecoded >= needIdx && !this._current) ||
-      curMs - targetMs > 50
+      curMs - needMs > 50
     ) {
-      // Same packet needed again after transfer: prefer clone of a re-decode
-      // from the nearest keyframe (correct) — unavoidable without a cache.
       await this._resetToKeyframe(keyframeIndexAtOrBefore(packets, targetMs));
     }
 
@@ -247,7 +263,10 @@ export class SequentialSourceDecoder {
       }
     }
 
-    // Drain until we have a frame at/near the target, or the queue is empty.
+    // Drain until we have decoded through `needMs` (packets[needIdx].timestampMs),
+    // NEVER comparing against `targetMs` (which is ahead of `needMs` during VFR
+    // pauses and previously caused catastrophic future-packet over-reads and
+    // full keyframe-reset storms on every static frame!).
     let spins = 0;
     while (
       !this._current &&
@@ -259,38 +278,28 @@ export class SequentialSourceDecoder {
     spins = 0;
     while (
       this._current &&
-      this._current.timestamp / 1000 + 0.75 < targetMs &&
+      this._current.timestamp / 1000 + 0.75 < needMs &&
       this._decoder.decodeQueueSize > 0 &&
       spins++ < 64
     ) {
       await this._waitFrame();
     }
 
-    // Under dual-source load the queue can drain while still behind target —
-    // feed a few more packets so we don't return a stale frame (duplicate)
-    // then jump on the next export tick.
-    let catchUp = 0;
-    while (
-      this._current &&
-      this._current.timestamp / 1000 + 0.75 < targetMs &&
-      this._nextPacket < packets.length &&
-      catchUp++ < 12
+    // If a decoder with internal reorder/buffering latency still hasn't emitted
+    // `needMs` after draining, flush is avoided unless truly empty; only feed a
+    // lookahead packet if `this._current` is strictly behind `needMs` AND we
+    // haven't already passed `needIdx` by more than 1 (never overshoot by >1 pkt).
+    if (
+      (!this._current || this._current.timestamp / 1000 + 0.75 < needMs) &&
+      this._decoder.decodeQueueSize === 0 &&
+      this._nextPacket <= needIdx &&
+      this._nextPacket < packets.length
     ) {
       this._feed(packets[this._nextPacket++]);
-      while (
-        this._current &&
-        this._current.timestamp / 1000 + 0.75 < targetMs &&
-        this._decoder.decodeQueueSize > 0
-      ) {
-        await this._waitFrame();
-      }
-      if (!this._current && this._decoder.decodeQueueSize > 0) {
-        await this._waitFrame();
-      }
+      if (this._decoder.decodeQueueSize > 0) await this._waitFrame();
     }
 
     if (!this._current) {
-      // Force a decode output by feeding the next packet if any, else wait.
       if (this._nextPacket < packets.length && this._decoder.decodeQueueSize === 0) {
         this._feed(packets[this._nextPacket++]);
       }
@@ -298,10 +307,12 @@ export class SequentialSourceDecoder {
     }
     if (!this._current) throw new Error('decoder produced no frame');
 
+    this._currentPacketIdx = needIdx;
+
     // Prefer clone so the decoder can keep `_current` for the next export
     // frame that maps to the same source packet (e.g. 60fps export from 30fps
-    // source, or main+cam both reading nearby times). Transfer ownership only
-    // when clone is unavailable — then the next same-index read re-decodes.
+    // source, or static VFR desktop pauses). Transfer ownership only when
+    // clone is unavailable — then the next same-index read re-decodes.
     if (typeof this._current.clone === 'function') {
       try {
         return this._current.clone();
@@ -309,6 +320,7 @@ export class SequentialSourceDecoder {
     }
     const frame = this._current;
     this._current = null;
+    this._currentPacketIdx = -1;
     return frame;
   }
 
